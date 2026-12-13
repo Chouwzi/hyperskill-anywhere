@@ -1,0 +1,29 @@
+{
+  "name": "@hyperskill-anywhere/core",
+  "version": "0.1.0",
+  "description": "Core TypeScript engine for Hyperskill Anywhere (OAuth2 PKCE, REST/WS API, IntelliJ storage_v3, YAML v5, lossless StageSwitcher, local runners, submissions)",
+  "license": "MIT",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "require": "./dist/index.js",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.test.json && node --test \"dist-test/tests/*.test.js\"",
+    "clean": "node -e \"const fs=require('fs');fs.rmSync('dist',{recursive:true,force:true});fs.rmSync('dist-test',{recursive:true,force:true})\""
+  },
+  "dependencies": {
+    "yaml": "^2.7.0"
+  }
+}

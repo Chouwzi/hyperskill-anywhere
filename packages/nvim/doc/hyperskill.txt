@@ -1,0 +1,192 @@
+*hyperskill.txt*   Hyperskill Anywhere plugin for Neovim, LazyVim & Termux
+
+==============================================================================
+CONTENTS                                                 *hyperskill-contents*
+
+    1. Introduction ................................. |hyperskill-intro|
+    2. Requirements ................................. |hyperskill-requirements|
+    3. Configuration ................................ |hyperskill-config|
+    4. Commands ..................................... |hyperskill-commands|
+    5. Keymaps ...................................... |hyperskill-keymaps|
+    6. History, Union Diff & Restore ................ |hyperskill-history|
+    7. Android Termux Support ....................... |hyperskill-termux|
+    8. Lualine Component ............................ |hyperskill-lualine|
+    9. Health Check ................................. |hyperskill-health|
+
+==============================================================================
+1. INTRODUCTION                                             *hyperskill-intro*
+
+`hyperskill.nvim` brings Hyperskill (JetBrains Academy) projects directly into
+Neovim and LazyVim across Linux, macOS, Windows, and Android Termux tablets.
+
+It communicates asynchronously with the `hyperskill` (`@hyperskill-anywhere/cli`)
+binary via `vim.system` and preserves full bidirectional compatibility with
+IntelliJ IDEA's YAML v5 course layout and `storage_v3` history engine, while
+fixing three critical JetBrains plugin bugs:
+
+  - Lossless stage switching (never silently deletes learner-created files).
+  - Full multi-file union history diff showing `[DELETED]`, `[ADDED]`,
+    `[MODIFIED]`, and `[UNCHANGED]` files with side-by-side `vimdiff` and
+    one-key restore.
+  - Unbounded paginated history browsing with cursor-based "Load more..."
+    traversal instead of a 20-commit cutoff.
+
+==============================================================================
+2. REQUIREMENTS                                      *hyperskill-requirements*
+
+  - Neovim >= 0.10.0 (`vim.system`, `vim.ui.open`, `vim.fs.find`)
+  - `@hyperskill-anywhere/cli` (`hyperskill` or `hs` on `PATH`, Node >= 20)
+  - Optional picker backend (auto-detected in order):
+      1. `snacks.nvim` (`Snacks.picker`, LazyVim v14+ default)
+      2. `telescope.nvim`
+      3. `fzf-lua`
+      4. Built-in `vim.ui.select` (zero external dependencies)
+  - Optional: `which-key.nvim` (v3), `lualine.nvim`
+  - Optional (Android Termux): `termux-api` (`termux-open-url`)
+
+==============================================================================
+3. CONFIGURATION                                           *hyperskill-config*
+
+Call `require("hyperskill").setup(opts)` with any overrides:
+>lua
+    require("hyperskill").setup({
+      cli = "hyperskill",            -- Executable name or argv table
+      cli_args = {},                 -- Extra arguments passed to CLI
+      ui = {
+        border = "rounded",
+        desc_layout = "vsplit",      -- "vsplit" | "float" (auto-floats < 75 cols)
+        width = 0.85,
+        height = 0.85,
+        split_width = 0.42,
+        max_split_cols = 92,
+        min_split_cols = 42,
+      },
+      keymaps = true,                -- true, false, or table of per-action keys
+      keymap_prefix = "<leader>h",
+      picker = "auto",               -- "auto"|"snacks"|"telescope"|"fzf-lua"|"select"
+      termux = {
+        auto_detect = true,
+        open_cmd = "termux-open-url",
+        prefer_manual_login = true,
+      },
+      auto_reload_buffers = true,    -- Run :checktime after switch/restore/sync
+      save_before_check = true,      -- Write modified buffers before :check
+      history_page_size = 50,
+    })
+<
+==============================================================================
+4. COMMANDS                                              *hyperskill-commands*
+
+All workflows are accessible through `:Hyperskill <subcommand> [args...]`
+with full tab-completion:
+
+    :Hyperskill login [--manual] [--code <url_or_code>] [--token <tok>]
+    :Hyperskill logout
+    :Hyperskill whoami
+    :Hyperskill open [<projectIdOrUrl>] [--dir <dir>] [--stage <n>]
+    :Hyperskill status
+    :Hyperskill desc [--stage <n>] [--raw-html] [--float|--vsplit]
+    :Hyperskill stages
+    :Hyperskill switch [<n>] [--strategy keep|replace|merge]
+    :Hyperskill next [--strategy keep|replace|merge]
+    :Hyperskill prev [--strategy keep|replace|merge]
+    :Hyperskill check [--no-submit]
+    :Hyperskill submit
+    :Hyperskill submissions [--limit <n>]
+    :Hyperskill history [--limit <n>] [--cursor <hash>] [--stage <n>] [--search <q>]
+    :Hyperskill diff [<commitHash>] [--file <relPath>]
+    :Hyperskill restore <commitHash> [--file <relPath>...] [--all] [--force]
+    :Hyperskill sync
+    :Hyperskill doctor
+
+==============================================================================
+5. KEYMAPS                                                *hyperskill-keymaps*
+
+Default Normal-mode mappings (when `keymaps = true`):
+
+    <leader>hd      Open task description viewer (`gx` opens topic links)
+    <leader>hc      Check current stage (runs local tests + submits; fills qf)
+    <leader>hs      Submit solution directly
+    <leader>hn      Switch to next stage
+    <leader>hp      Switch to previous stage
+    <leader>hg      Open stages picker
+    <leader>hh      Open paginated history -> union diff -> restore viewer
+    <leader>hS      Browse past Hyperskill submissions
+    <leader>ho      Open / scaffold a Hyperskill project (interactive wizard)
+    <leader>hl      Login (Termux-aware OAuth flow)
+    <leader>hi      Show project status summary
+
+Inside the Task Description buffer:
+    q               Close panel
+    gx              Open Markdown/URL link under cursor (uses termux-open-url)
+    ]s / [s         Switch to next / previous stage
+    c               Check current stage
+
+Inside the Check Results buffer:
+    q               Close panel
+    f               Open quickfix list (`:copen`) for compilation errors
+    c               Re-run check
+
+==============================================================================
+6. HISTORY, UNION DIFF & RESTORE                          *hyperskill-history*
+
+Running `:Hyperskill history` (or `<leader>hh`) opens a paginated browser over
+`storage_v3` commits. Select the trailing `Load more commits...` entry to
+fetch older pages indefinitely using `nextCursor`.
+
+Selecting any commit opens the Multi-File Union Diff panel listing every file
+in `(disk ∪ snapshot)` with `[DELETED]`, `[ADDED]`, `[MODIFIED]`, and
+`[UNCHANGED]` badges.
+
+Inside the Union Diff panel:
+    <CR> or d       Open side-by-side `vimdiff` tab (works even on DELETED files!)
+    u               Show unified diff inline in a floating window
+    r               Restore the file under cursor (creates a safe restore commit)
+    R               Restore the ENTIRE snapshot (with confirmation)
+    p               Open a picker over all files in the commit
+    q               Close panel
+
+Inside a side-by-side `vimdiff` tab:
+    r               Restore this file from the snapshot
+    R               Restore the entire snapshot
+    q               Close the diff tab
+
+All restores automatically run `:checktime` when `auto_reload_buffers = true`.
+
+==============================================================================
+7. ANDROID TERMUX SUPPORT                                  *hyperskill-termux*
+
+`hyperskill.nvim` automatically detects Android Termux (`$TERMUX_VERSION` or
+`/data/data/com.termux`):
+
+  - `:Hyperskill login` recommends the 2-step `--manual` OAuth PKCE flow:
+    1. Opens Hyperskill's authorization URL via `termux-open-url`.
+    2. Prompts via `vim.ui.input` for the redirected `http://127.0.0.1:...`
+       URL (or code) so Android killing background processes never breaks login.
+  - Task description splits automatically degrade to centered floats on narrow
+    portrait screens (`columns < 75`).
+  - `gx` opens topic links via `termux-open-url`.
+
+==============================================================================
+8. LUALINE COMPONENT                                      *hyperskill-lualine*
+
+Add the non-blocking cached status component to `lualine.nvim`:
+>lua
+    require("lualine").setup({
+      sections = {
+        lualine_x = {
+          require("hyperskill.ui").lualine(),
+        },
+      },
+    })
+<
+Options: `{ icon = "󰑴", icons = true, show_project = false }`.
+
+==============================================================================
+9. HEALTH CHECK                                            *hyperskill-health*
+
+Run `:checkhealth hyperskill` (or `:Hyperskill doctor`) to inspect Neovim
+version, CLI availability, Node.js version, Termux browser helper, detected
+picker backend, authentication status, active project, and language toolchains.
+
+vim:tw=78:ts=8:ft=help:norl:

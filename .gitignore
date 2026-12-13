@@ -1,0 +1,30 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+dist-test/
+out/
+*.tsbuildinfo
+*.vsix
+
+# Logs & temp
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+tmp/
+.tmp/
+.backup*
+
+# Secrets & local credentials (NEVER commit)
+.env
+.env.*
+credentials.json
+pending-auth.json
+*.pem
+*.key
+
+# Editor / IDE
+.idea/
+.vscode-test/

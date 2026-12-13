@@ -1,0 +1,26 @@
+{
+  "name": "@hyperskill-anywhere/cli",
+  "version": "0.1.0",
+  "description": "Cross-platform CLI for Hyperskill Anywhere (Terminal, Android Termux, Neovim backend)",
+  "license": "MIT",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "hyperskill": "./dist/bin.js",
+    "hs": "./dist/bin.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.test.json && node --test \"dist-test/tests/*.test.js\"",
+    "clean": "node -e \"const fs=require('fs');fs.rmSync('dist',{recursive:true,force:true});fs.rmSync('dist-test',{recursive:true,force:true})\""
+  },
+  "dependencies": {
+    "@hyperskill-anywhere/core": "^0.1.0"
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "name": "hyperskill-anywhere",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Bidirectional IntelliJ-compatible Hyperskill client for CLI, Termux, Neovim, and VS Code",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "workspaces": [
+    "packages/core",
+    "packages/cli",
+    "packages/vscode"
+  ],
+  "scripts": {
+    "build": "npm run build -w @hyperskill-anywhere/core && npm run build -w @hyperskill-anywhere/cli && npm run build -w hyperskill-anywhere",
+    "build:all": "npm run build --workspaces --if-present",
+    "test": "npm test -w @hyperskill-anywhere/core && npm test -w @hyperskill-anywhere/cli && npm test -w hyperskill-anywhere",
+    "clean": "npm run clean --workspaces --if-present"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.3"
+  }
+}
