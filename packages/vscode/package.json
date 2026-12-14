@@ -1,7 +1,7 @@
 {
   "name": "hyperskill-anywhere",
   "displayName": "Hyperskill Anywhere",
-  "description": "Lightweight, IntelliJ storage_v3-compatible Hyperskill Academy integration for VS Code with lossless stage switching, full union history diff, and one-click restore.",
+  "description": "VS Code extension for Hyperskill projects with IntelliJ storage_v3 compatibility, stage switching, snapshot history diff, and file restore.",
   "version": "0.1.0",
   "publisher": "chouwzi",
   "license": "MIT",
@@ -321,7 +321,7 @@
             "Ask which strategy to use whenever forward stage switching hits divergent edits.",
             "Keep the target stage's previously saved snapshot (safe default).",
             "Replace the target stage with the current stage's propagated files.",
-            "Merge both stages losslessly, preserving learner-created files from both."
+            "Merge both stages, preserving learner-created files from both."
           ],
           "default": "prompt",
           "description": "Conflict resolution strategy when switching forward into a previously visited stage with divergent learner changes."

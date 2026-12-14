@@ -248,13 +248,13 @@ install_base_packages() {
 
   # Check termux-open-url / termux-api availability
   if command -v termux-open-url >/dev/null 2>&1; then
-    log_ok "termux-open-url is available (one-tap OAuth & topic links enabled)"
+    log_ok "termux-open-url is available (browser OAuth & topic links enabled)"
   else
     log_warn "termux-open-url not found."
-    log_info "For one-tap browser OAuth & topic links inside Neovim:"
+    log_info "To open browser OAuth & topic links from Neovim:"
     log_info "  1. Install the Termux:API Android app (from F-Droid, matching your Termux build)."
     log_info "  2. Run: pkg install termux-api"
-    log_info "  (Note: 'hyperskill login --manual' still works cleanly even without termux-api.)"
+    log_info "  (Note: 'hyperskill login --manual' works without termux-api.)"
   fi
 }
 
@@ -491,7 +491,7 @@ print_language_and_next_steps() {
      so glibc JVM binaries cannot execute under Termux. Hyperskill Anywhere
      automatically passes `-Porg.gradle.java.installations.auto-download=false`
      and `--no-daemon --console=plain` on Termux so Gradle uses your native
-     Termux `openjdk-21` ($JAVA_HOME) reliably without OOM daemon kills.
+     Termux `openjdk-21` ($JAVA_HOME) without Gradle daemon memory overhead.
 
 2. Python:
    - Install Python:

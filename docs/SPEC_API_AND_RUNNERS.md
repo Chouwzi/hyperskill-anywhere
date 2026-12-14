@@ -2,9 +2,9 @@
 
 > **Source of Truth**: Reverse-engineered directly from JetBrains IntelliJ IDEA plugin **`HyperskillAcademy-2026.23-2026.2`** (`hs-core.jar`, `hs-edu-format.jar`, and language modules `hs-jvm-core.jar`, `hs-Java.jar`, `hs-Kotlin.jar`, `hs-Python.jar`, `hs-JavaScript.jar`, `hs-Go.jar`, `hs-Rust.jar`, `hs-Shell.jar`, `hs-Cpp.jar`, `hs-CSharp.jar`, `hs-Php.jar`, `hs-Scala.jar`).
 >
-> **Scope**: Implementation-ready specification for `hyperskill-anywhere` (headless CLI / Termux / Neovim client) covering OAuth2 PKCE authentication, the full Hyperskill REST & Centrifugo v2 WebSocket API, submission & grading contracts for all task types, local test runner execution & output parsing across languages, and local build/publish environment readiness.
+> **Scope**: Technical specification for `hyperskill-anywhere` (CLI / Termux / Neovim / VS Code client) covering OAuth2 PKCE authentication, the Hyperskill REST & Centrifugo v2 WebSocket API, submission & grading contracts for task types, local test runner execution & output parsing across languages, and local build/publish environment checks.
 >
-> **Security Note**: This document contains only public protocol specifications and public plugin constants extracted from the distributed JetBrains Marketplace JARs. It contains zero personal credentials, tokens, or PII.
+> **Security Note**: This document contains only public protocol specifications and public plugin constants extracted from the distributed JetBrains Marketplace JARs. It contains no personal credentials, tokens, or PII.
 
 ---
 

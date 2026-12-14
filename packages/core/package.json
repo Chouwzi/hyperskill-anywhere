@@ -1,7 +1,7 @@
 {
   "name": "@hyperskill-anywhere/core",
   "version": "0.1.0",
-  "description": "Core TypeScript engine for Hyperskill Anywhere (OAuth2 PKCE, REST/WS API, IntelliJ storage_v3, YAML v5, lossless StageSwitcher, local runners, submissions)",
+  "description": "Core TypeScript library for Hyperskill Anywhere (OAuth2 PKCE, REST/WS API, IntelliJ storage_v3, YAML v5, stage switcher, local runners, submissions)",
   "license": "MIT",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

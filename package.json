@@ -2,7 +2,7 @@
   "name": "hyperskill-anywhere",
   "private": true,
   "version": "0.1.0",
-  "description": "Bidirectional IntelliJ-compatible Hyperskill client for CLI, Termux, Neovim, and VS Code",
+  "description": "Hyperskill Academy client for CLI, Termux, Neovim, and VS Code with IntelliJ storage_v3 compatibility",
   "license": "MIT",
   "engines": {
     "node": ">=20.0.0"

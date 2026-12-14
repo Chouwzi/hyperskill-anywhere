@@ -1,5 +1,5 @@
--- Drop-in LazyVim / lazy.nvim plugin specification for hyperskill.nvim.
--- Works seamlessly with LazyVim v14+ (Snacks.picker, which-key v3, lualine.nvim)
+-- LazyVim / lazy.nvim plugin specification for hyperskill.nvim.
+-- Compatible with LazyVim v14+ (Snacks.picker, which-key v3, lualine.nvim)
 -- as well as standalone Neovim >= 0.10 on Desktop and Android Termux.
 
 return {
@@ -85,7 +85,7 @@ return {
     },
   },
 
-  -- Optional lualine.nvim status component (lightweight cached status, never blocks UI)
+  -- Optional lualine.nvim status component (async-cached status)
   {
     "nvim-lualine/lualine.nvim",
     optional = true,

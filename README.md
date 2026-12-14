@@ -1,26 +1,26 @@
 # Hyperskill Anywhere
 
-**Lightweight, open-source Hyperskill Academy (JetBrains Academy) client for VS Code, Neovim (LazyVim), Android Termux, and the Terminal — with 100% bidirectional IntelliJ IDEA `storage_v3` compatibility.**
+**Open-source Hyperskill Academy (JetBrains Academy) client for VS Code, Neovim (LazyVim), Android Termux, and the terminal, compatible with IntelliJ IDEA's YAML v5 and `storage_v3` project format.**
 
-Solve Hyperskill projects anywhere without IntelliJ IDEA's multi-gigabyte RAM overhead, switch seamlessly back and forth between IntelliJ IDEA and VS Code / Neovim / Termux on the same project folder, and avoid the data-loss and history bugs present in JetBrains' `HyperskillAcademy 2026.23` plugin.
+Work on Hyperskill projects in VS Code, Neovim, Termux, or the terminal while keeping the same project directory readable and writable by IntelliJ IDEA, and address three stage-switching and history bugs present in JetBrains' `HyperskillAcademy 2026.23` plugin.
 
 ---
 
-## Why Hyperskill Anywhere?
+## Overview
 
-1. **Works Everywhere (Desktop & Mobile)**:
-   - **VS Code Extension** (`packages/vscode`): Lightweight single-file `esbuild` bundle with Activity Bar views, themed Webview Task Panel, Problems tab compiler diagnostics, and native side-by-side snapshot diffs.
+1. **Supported Clients (Desktop and Android Termux)**:
+   - **VS Code Extension** (`packages/vscode`): Bundled into a single JavaScript file (`dist/extension.js`) with `esbuild`, providing Activity Bar views, a Webview Task Panel, Problems tab compiler diagnostics, and side-by-side snapshot diffs.
    - **Neovim / LazyVim Plugin** (`packages/nvim`): Async `vim.system` client with **Snacks.picker / Telescope / fzf-lua**, `which-key` v3, `lualine`, quickfix compiler diagnostics, and responsive Android Termux tablet/phone floats.
-   - **Cross-Platform CLI** (`packages/cli`): Standalone `hyperskill` / `hs` binary with human-readable output and strict `--json` envelopes for editor integrations and scripting (zero native C++ addons — installs cleanly on Android Termux!).
-2. **100% Bidirectional IntelliJ IDEA Compatibility**:
-   - Reads and writes IntelliJ's exact **YAML v5** course files (`course-info.yaml`, `course-remote-info.yaml`, `lesson-info.yaml`, `task-info.yaml`, `task-remote-info.yaml`), SQLite template store (`.idea/.author_contents_storage_db`), and **binary `storage_v3` snapshot DAG** (`.idea/frameworkLessonHistory/storage_v3` — 6-bit recursive varints, Java Modified UTF-8, RFC 1950 zlib framing, exact Blob/Snapshot/Commit SHA-256 hashing).
-3. **Fixes 3 Critical IntelliJ `HyperskillAcademy 2026.23` Bugs**:
+   - **CLI** (`packages/cli`): Standalone `hyperskill` / `hs` binary written in TypeScript/Node.js without native C++ addons (depends only on Node.js built-ins and `yaml`), providing text output and `--json` envelopes for editor integrations and scripting on desktop and Android Termux.
+2. **Bidirectional IntelliJ IDEA Format Compatibility**:
+   - Reads and writes IntelliJ's **YAML v5** course files (`course-info.yaml`, `course-remote-info.yaml`, `lesson-info.yaml`, `task-info.yaml`, `task-remote-info.yaml`), SQLite template store (`.idea/.author_contents_storage_db`), and **binary `storage_v3` snapshot DAG** (`.idea/frameworkLessonHistory/storage_v3` — 6-bit recursive varints, Java Modified UTF-8, RFC 1950 zlib framing, exact Blob/Snapshot/Commit SHA-256 hashing).
+3. **Fixes for 3 IntelliJ `HyperskillAcademy 2026.23` Bugs**:
 
-| Bug | Behavior in IntelliJ `HyperskillAcademy 2026.23` | Fixed Behavior in Hyperskill Anywhere |
+| Bug | Behavior in IntelliJ `HyperskillAcademy 2026.23` | Behavior in Hyperskill Anywhere |
 |---|---|---|
-| **Bug A — Silent File Loss** | `FrameworkLessonManagerImpl.withoutDeletedTemplateFiles` silently deletes learner-created files during stage switching whenever `learnerModified` metadata is absent or `task-info.yaml` lacks those files. | **Lossless Stage Switching**: Removes the destructive filter completely, self-heals `learner_created: true` in `task-info.yaml`, verifies pre-switch commits before any write, and supports `keep` / `replace` / lossless `merge` conflict strategies. |
-| **Bug B — Blind History Diff & Broken Restore** | `HistoryLinkHandler.showDiff` only diffs files currently existing on disk (`mapNotNull`), falsely reporting `"Contents are identical"` when learner files were deleted; `ApplyCodeAction` throws `IllegalStateException` on deleted files. | **Full Union Diff (`disk ∪ snapshot`) & Atomic Restore**: Displays every `DELETED`, `MODIFIED`, `ADDED`, and `UNCHANGED` file, opens side-by-side diffs even for deleted files, and provides one-click single-file and full-snapshot restore (auto-saving first so every restore is undoable). |
-| **Bug C — 20-Commit History Ceiling** | `HistoryTab.collectCommitsForRef` uses recursive DFS hardcoded to stop at `depth > 20`, hiding older commits once a project accumulates auto-saves. | **Unbounded Chronological DAG Pagination**: Priority-queue (`max-heap` by timestamp) cursor pagination traverses arbitrarily deep histories (hundreds/thousands of commits + merges) all the way back to the root commit. |
+| **Bug A — Silent File Loss** | `FrameworkLessonManagerImpl.withoutDeletedTemplateFiles` silently deletes learner-created files during stage switching whenever `learnerModified` metadata is absent or `task-info.yaml` lacks those files. | **Preserves Learner Files on Stage Switch**: Removes the `withoutDeletedTemplateFiles` filter, adds missing `learner_created: true` entries in `task-info.yaml`, verifies pre-switch commits before writing, and supports `keep` / `replace` / `merge` conflict strategies. |
+| **Bug B — Blind History Diff & Broken Restore** | `HistoryLinkHandler.showDiff` only diffs files currently existing on disk (`mapNotNull`), falsely reporting `"Contents are identical"` when learner files were deleted; `ApplyCodeAction` throws `IllegalStateException` on deleted files. | **Union Diff (`disk ∪ snapshot`) & Snapshot Restore**: Lists `DELETED`, `MODIFIED`, `ADDED`, and `UNCHANGED` files across disk and snapshot, opens side-by-side diffs for deleted files, and supports single-file and whole-snapshot restore (auto-saving current state first so restores can be reverted). |
+| **Bug C — 20-Commit History Ceiling** | `HistoryTab.collectCommitsForRef` uses recursive DFS hardcoded to stop at `depth > 20`, hiding older commits once a project accumulates auto-saves. | **Paginated DAG Traversal**: Priority-queue (`max-heap` by timestamp) cursor pagination traverses commit history and merge parents back to the root commit without a 20-commit depth limit. |
 
 ---
 
@@ -31,13 +31,13 @@ hyperskill-anywhere/
 ├── packages/
 │   ├── core/          # @hyperskill-anywhere/core — Auth (PKCE), REST/WS API, storage_v3, YAML v5, StageSwitcher, runners
 │   ├── cli/           # @hyperskill-anywhere/cli  — `hyperskill` / `hs` CLI + `--json` protocol
-│   ├── vscode/        # hyperskill-anywhere       — Lightweight VS Code Extension (esbuild bundle)
+│   ├── vscode/        # hyperskill-anywhere       — VS Code extension (esbuild bundle)
 │   └── nvim/          # hyperskill.nvim           — Neovim 0.10+ / LazyVim plugin
 ├── scripts/
-│   └── termux-install.sh  # One-step Android Termux + LazyVim installer
+│   └── termux-install.sh  # Android Termux + LazyVim setup script
 └── docs/
-    ├── SPEC_API_AND_RUNNERS.md     # Full OAuth2 PKCE, REST/Centrifugo WS API & test runner spec
-    └── SPEC_FORMAT_AND_STORAGE.md  # Full storage_v3 binary spec, YAML v5 schema & Bug A/B/C analysis
+    ├── SPEC_API_AND_RUNNERS.md     # OAuth2 PKCE, REST/Centrifugo WS API & test runner spec
+    └── SPEC_FORMAT_AND_STORAGE.md  # storage_v3 binary spec, YAML v5 schema & Bug A/B/C analysis
 ```
 
 ---
@@ -46,7 +46,7 @@ hyperskill-anywhere/
 
 ### 1. VS Code Extension
 
-See full details in [`packages/vscode/README.md`](packages/vscode/README.md).
+See [`packages/vscode/README.md`](packages/vscode/README.md) for details.
 
 ```bash
 git clone https://github.com/Chouwzi/hyperskill-anywhere.git
@@ -54,7 +54,7 @@ cd hyperskill-anywhere
 npm install
 npm run build
 
-# Package a lightweight .vsix and install it into VS Code
+# Package the .vsix and install it into VS Code
 npm run package -w hyperskill-anywhere
 code --install-extension packages/vscode/hyperskill-anywhere-0.1.0.vsix
 ```
@@ -67,9 +67,9 @@ Once installed:
 
 ### 2. Android Termux + Neovim (LazyVim)
 
-See full details in [`packages/nvim/README.md`](packages/nvim/README.md).
+See [`packages/nvim/README.md`](packages/nvim/README.md) for details.
 
-#### One-Line Termux Setup
+#### Termux Setup Script
 
 ```bash
 git clone https://github.com/Chouwzi/hyperskill-anywhere.git ~/hyperskill-anywhere
@@ -140,11 +140,11 @@ hyperskill desc
 hyperskill stages
 hyperskill check                 # Run local tests + submit result
 hyperskill check --no-submit     # Local tests only
-hyperskill next                  # Lossless stage propagation
-hyperskill prev                  # Lossless backward switch
+hyperskill next                  # Switch to next stage (preserves learner files)
+hyperskill prev                  # Switch to previous stage (preserves learner files)
 hyperskill switch 3 --strategy keep|replace|merge
 
-# Fixed storage_v3 History, Union Diff & One-Click Restore
+# storage_v3 History, Union Diff & Restore
 hyperskill history --limit 50
 hyperskill history --cursor <nextCursor>
 hyperskill diff <commitHash>
@@ -176,16 +176,16 @@ Every command supports `--json` (emitting a single `{ "ok": true, "data": ... }`
 
 ## Technical Specifications
 
-- **[`docs/SPEC_API_AND_RUNNERS.md`](docs/SPEC_API_AND_RUNNERS.md)** — Complete OAuth2 PKCE (`127.0.0.1:63342..63362`), 20 Hyperskill REST endpoints, Centrifugo v2 WebSocket state machine, submission/quiz contracts, and multi-language test runner protocols.
+- **[`docs/SPEC_API_AND_RUNNERS.md`](docs/SPEC_API_AND_RUNNERS.md)** — OAuth2 PKCE (`127.0.0.1:63342..63362`), 20 Hyperskill REST endpoints, Centrifugo v2 WebSocket state machine, submission/quiz contracts, and multi-language test runner protocols.
 - **[`docs/SPEC_FORMAT_AND_STORAGE.md`](docs/SPEC_FORMAT_AND_STORAGE.md)** — Byte-level `storage_v3` specification with verified test vectors, YAML v5 schemas, StageSwitcher state machine, and bytecode-verified root cause analyses for Bugs A, B, and C.
 
 ---
 
 ## Tóm tắt nhanh (Tiếng Việt)
 
-**Hyperskill Anywhere** giúp bạn học và giải các project của **Hyperskill (JetBrains Academy)** trực tiếp trên **VS Code**, **Neovim (LazyVim)** (kể cả trên **Android Termux**), hoặc **Terminal CLI** mà không cần mở IntelliJ IDEA nặng RAM — đồng thời tương thích 100% hai chiều với định dạng `course-info.yaml` và lịch sử `storage_v3` của IntelliJ IDEA.
+**Hyperskill Anywhere** hỗ trợ làm các project của **Hyperskill (JetBrains Academy)** trên **VS Code**, **Neovim (LazyVim)** (bao gồm **Android Termux**) hoặc **Terminal CLI**, đọc và ghi cùng định dạng `course-info.yaml` (YAML v5) và lịch sử `storage_v3` của IntelliJ IDEA.
 
-- **Khắc phục 3 lỗi nghiêm trọng của plugin IntelliJ (`2026.23`)**: không bao giờ tự xóa file do người học tạo khi chuyển stage; xem đầy đủ Union Diff (kể cả file đã bị xóa) và khôi phục 1-click; duyệt toàn bộ lịch sử `storage_v3` không bị giới hạn 20 commit.
+- **Khắc phục 3 lỗi của plugin IntelliJ (`2026.23`)**: giữ lại các file do người học tạo khi chuyển stage; hiển thị Union Diff (bao gồm file đã xóa khỏi ổ đĩa) kèm lệnh khôi phục từng file hoặc cả snapshot; phân trang lịch sử `storage_v3` không bị giới hạn 20 commit.
 - **VS Code**: Build bằng `npm install && npm run build && npm run package -w hyperskill-anywhere`, sau đó cài file `.vsix` sinh ra.
 - **Android Termux + LazyVim**: Chạy `bash scripts/termux-install.sh --from-source . --write-lazyvim` và đăng nhập bằng `:Hyperskill login` (hỗ trợ chế độ dán URL/code `--manual` an toàn khi Android tạm dừng Termux).
 

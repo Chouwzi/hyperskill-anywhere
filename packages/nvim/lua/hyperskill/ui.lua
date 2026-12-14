@@ -9,7 +9,7 @@ local NS = vim.api.nvim_create_namespace("hyperskill_ui")
 ---@type nil|fun(url: string): boolean
 M._url_opener = nil
 
----Cached lightweight project status for lualine (never blocks UI).
+---Async-cached project status for lualine.
 M._state = {
   in_project = false,
   project_dir = nil,
@@ -1178,7 +1178,7 @@ function M.show_status(status_data)
 end
 
 -- ============================================================================
--- 5. Lualine Component (Lightweight Cached Status, Zero UI Blocking)
+-- 5. Lualine Component (Async-Cached Status)
 -- ============================================================================
 
 ---Update internal cached status from a `status`, `switch`, `check`, or `open` response.

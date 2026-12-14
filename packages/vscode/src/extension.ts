@@ -816,7 +816,7 @@ export class HyperskillController implements vscode.Disposable {
             strategy: 'keep' as ConflictStrategy,
           },
           {
-            label: '$(git-merge) Merge Both (Lossless Union)',
+            label: '$(git-merge) Merge Both (Union)',
             description: 'Keep learner-created files from both stages; prefer current edits on overlap',
             strategy: 'merge' as ConflictStrategy,
           },
@@ -1071,7 +1071,7 @@ export class HyperskillController implements vscode.Disposable {
       ],
       {
         title: `Restore Full Snapshot ${short}${commitMessage ? ` — ${commitMessage}` : ''}`,
-        placeHolder: 'Current workspace is auto-saved first so restore is 100% undoable',
+        placeHolder: 'Current workspace is auto-saved first so the restore can be reverted',
       },
     );
     if (!modePick) return;

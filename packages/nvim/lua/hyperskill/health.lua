@@ -46,7 +46,7 @@ function M.check()
       health.warn(
         "Android Termux detected, but `" .. open_cmd .. "` is not on PATH",
         {
-          "Install termux-api (`pkg install termux-api`) and the Termux:API Android companion app for one-tap browser OAuth.",
+          "Install termux-api (`pkg install termux-api`) and the Termux:API Android companion app to open browser OAuth links directly.",
           "Manual URL copy/paste login (`:Hyperskill login --manual`) still works without termux-api.",
         }
       )

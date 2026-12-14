@@ -20,16 +20,16 @@ CONTENTS                                                 *hyperskill-contents*
 Neovim and LazyVim across Linux, macOS, Windows, and Android Termux tablets.
 
 It communicates asynchronously with the `hyperskill` (`@hyperskill-anywhere/cli`)
-binary via `vim.system` and preserves full bidirectional compatibility with
-IntelliJ IDEA's YAML v5 course layout and `storage_v3` history engine, while
-fixing three critical JetBrains plugin bugs:
+binary via `vim.system` and maintains read/write compatibility with IntelliJ
+IDEA's YAML v5 course layout and `storage_v3` history format, while addressing
+three JetBrains plugin bugs:
 
-  - Lossless stage switching (never silently deletes learner-created files).
-  - Full multi-file union history diff showing `[DELETED]`, `[ADDED]`,
+  - Preserves learner-created files when switching stages.
+  - Multi-file union history diff showing `[DELETED]`, `[ADDED]`,
     `[MODIFIED]`, and `[UNCHANGED]` files with side-by-side `vimdiff` and
-    one-key restore.
-  - Unbounded paginated history browsing with cursor-based "Load more..."
-    traversal instead of a 20-commit cutoff.
+    single-key restore.
+  - Paginated history browsing with cursor-based "Load more..." traversal
+    without a 20-commit cutoff.
 
 ==============================================================================
 2. REQUIREMENTS                                      *hyperskill-requirements*
@@ -40,7 +40,7 @@ fixing three critical JetBrains plugin bugs:
       1. `snacks.nvim` (`Snacks.picker`, LazyVim v14+ default)
       2. `telescope.nvim`
       3. `fzf-lua`
-      4. Built-in `vim.ui.select` (zero external dependencies)
+      4. Built-in `vim.ui.select` (no extra picker plugin required)
   - Optional: `which-key.nvim` (v3), `lualine.nvim`
   - Optional (Android Termux): `termux-api` (`termux-open-url`)
 
@@ -78,7 +78,7 @@ Call `require("hyperskill").setup(opts)` with any overrides:
 4. COMMANDS                                              *hyperskill-commands*
 
 All workflows are accessible through `:Hyperskill <subcommand> [args...]`
-with full tab-completion:
+with tab-completion:
 
     :Hyperskill login [--manual] [--code <url_or_code>] [--token <tok>]
     :Hyperskill logout
@@ -139,7 +139,7 @@ in `(disk ∪ snapshot)` with `[DELETED]`, `[ADDED]`, `[MODIFIED]`, and
 `[UNCHANGED]` badges.
 
 Inside the Union Diff panel:
-    <CR> or d       Open side-by-side `vimdiff` tab (works even on DELETED files!)
+    <CR> or d       Open side-by-side `vimdiff` tab (including DELETED files)
     u               Show unified diff inline in a floating window
     r               Restore the file under cursor (creates a safe restore commit)
     R               Restore the ENTIRE snapshot (with confirmation)
@@ -162,7 +162,8 @@ All restores automatically run `:checktime` when `auto_reload_buffers = true`.
   - `:Hyperskill login` recommends the 2-step `--manual` OAuth PKCE flow:
     1. Opens Hyperskill's authorization URL via `termux-open-url`.
     2. Prompts via `vim.ui.input` for the redirected `http://127.0.0.1:...`
-       URL (or code) so Android killing background processes never breaks login.
+       URL (or code) so suspending Termux in the background does not abort
+       login.
   - Task description splits automatically degrade to centered floats on narrow
     portrait screens (`columns < 75`).
   - `gx` opens topic links via `termux-open-url`.
@@ -170,7 +171,7 @@ All restores automatically run `:checktime` when `auto_reload_buffers = true`.
 ==============================================================================
 8. LUALINE COMPONENT                                      *hyperskill-lualine*
 
-Add the non-blocking cached status component to `lualine.nvim`:
+Add the async-cached status component to `lualine.nvim`:
 >lua
     require("lualine").setup({
       sections = {

@@ -92,7 +92,7 @@ function M.setup_keymaps()
   end
 end
 
----Set up lightweight autocmds to refresh lualine cache only when inside a Hyperskill project.
+---Set up autocmds to refresh the lualine cache when inside a Hyperskill project.
 local function setup_autocmds()
   local group = vim.api.nvim_create_augroup("HyperskillAnywhere", { clear = true })
   vim.api.nvim_create_autocmd({ "BufEnter", "DirChanged" }, {

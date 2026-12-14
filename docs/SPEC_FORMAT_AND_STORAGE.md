@@ -1,6 +1,6 @@
 # Hyperskill Anywhere — Course Format, `storage_v3` Engine, Stage Propagation & History UI Specification
 
-> **Status**: Implementation-Ready Reverse-Engineering Specification
+> **Status**: Reverse-Engineering Specification
 > **Baseline Target**: JetBrains `HyperskillAcademy` Plugin `2026.23-2026.2` (IntelliJ IDEA `2026.2`)
 > **Inspected Artifacts (Read-Only)**:
 > - `hs-framework-storage.jar` (`FileBasedFrameworkStorage`, `FileEntry`, `FrameworkStorageUtils`, `Commit`, `RefInfo`)
@@ -13,11 +13,11 @@
 
 ## Compatibility Contract
 
-**Hyperskill Anywhere** MUST maintain **full bidirectional on-disk compatibility** with JetBrains IntelliJ IDEA's Hyperskill Academy plugin:
+**Hyperskill Anywhere** MUST maintain **bidirectional on-disk compatibility** with JetBrains IntelliJ IDEA's Hyperskill Academy plugin:
 
-1. **Read Compatibility**: Any project created or edited in IntelliJ IDEA (YAML v5 metadata, `.idea/.author_contents_storage_db`, `.idea/frameworkLessonHistory/storage_v3`) opens cleanly in Hyperskill Anywhere with full stage history intact.
+1. **Read Compatibility**: Any project created or edited in IntelliJ IDEA (YAML v5 metadata, `.idea/.author_contents_storage_db`, `.idea/frameworkLessonHistory/storage_v3`) opens in Hyperskill Anywhere with stage history intact.
 2. **Write Compatibility**: Any stage switch, auto-save, conflict merge, file restore, or task check performed by Hyperskill Anywhere writes valid YAML v5 files and valid `storage_v3` objects/refs/`HEAD` that IntelliJ IDEA reads without error or corruption.
-3. **Behavioral Safety Divergence (Intentional Bug Fixes)**: While the **on-disk format** is 100% identical, Hyperskill Anywhere intentionally fixes **three severe bugs** in `HyperskillAcademy 2026.23-2026.2` (Section 4):
+3. **Behavioral Safety Divergence (Intentional Bug Fixes)**: While the **on-disk format** matches IntelliJ IDEA, Hyperskill Anywhere intentionally fixes **three bugs** in `HyperskillAcademy 2026.23-2026.2` (Section 4):
    - **Bug A**: Eliminates silent deletion of learner-created files (`withoutDeletedTemplateFiles`).
    - **Bug B**: Fixes blind history diff and broken restore (`HistoryLinkHandler.showDiff` & `ApplyCodeAction`).
    - **Bug C**: Eliminates the hardcoded 20-commit history cutoff (`HistoryTab.collectCommitsForRef`).
@@ -522,7 +522,7 @@ CREATE TABLE IF NOT EXISTS Contents (
 - **Value Format**: Raw file bytes (`UTF-8` bytes for textual files; raw binary bytes for binary files).
 - **Why this matters for Hyperskill Anywhere**:
   1. When reading an IntelliJ project, original author templates (including test files for non-active stages!) live in `.idea/.author_contents_storage_db` (or can be refreshed from the Hyperskill Steps API if missing).
-  2. When scaffolding a new project, writing original author templates into `.idea/.author_contents_storage_db` keeps `task-info.yaml` concise and enables IntelliJ to open the project seamlessly, **AND** gives Hyperskill Anywhere an authoritative template manifest to prevent Bug A!
+  2. When scaffolding a new project, writing original author templates into `.idea/.author_contents_storage_db` keeps `task-info.yaml` concise and allows IntelliJ to open the project directly, **AND** gives Hyperskill Anywhere an authoritative template manifest to prevent Bug A.
 
 ---
 
@@ -834,7 +834,7 @@ flowchart TD
     Start["Step: currentTask -> targetTask (delta = +1 or -1)"] --> ResetChain{"delta < 0?"}
     ResetChain -- Yes --> ClearProp["propagationActive = null"]
     ResetChain -- No --> ReadDisk
-    ClearProp --> ReadDisk["Read current propagatable disk files in task/ (LOSSLESS - Fix A)"]
+    ClearProp --> ReadDisk["Read current propagatable disk files in task/ (preserve learner files - Fix A)"]
 
     ReadDisk --> Pristine{"currentHasStorage AND\ndisk == currentTemplate AND\nstoredSnapshot != disk?"}
     Pristine -- Yes --> UseStored["effectiveCurrent = storedSnapshot\n(skip overwriting currentRef)"]
@@ -950,7 +950,7 @@ Triggered when `delta < 0`, OR `isAncestor(currentRef, targetRef) === true`, OR 
 #### Auto-Save Trigger (`saveCurrentTaskSnapshot`)
 - Triggered on editor save (debounced, e.g. 500ms–2s in Hyperskill Anywhere, or on Save All / before Check / before window close) while `!isNavigating && isStorageSynced`.
 - Reads current propagatable disk files, compares against `storage.getSnapshot(currentRef)` propagatable entries; if any file was added, modified, or deleted, builds full snapshot (disk propagatable + active stage tests) and calls `saveSnapshot(currentRef, fullSnapshot, parentRef, "Auto-save changes for '<taskName>'")`.
-- Because `saveSnapshot` deduplicates identical `snapshotHash`, redundant triggers are zero-cost no-ops.
+- Because `saveSnapshot` deduplicates identical `snapshotHash`, redundant triggers are no-ops.
 
 #### Author Template Updates (`FrameworkTaskUpdateInfo` & `updateUserChanges`)
 When the remote Hyperskill project updates stage templates:
@@ -1011,9 +1011,9 @@ val keep = when {
    - `withoutDeletedTemplateFiles` silently strips **every single learner-created file** from `targetState` / `currentDiskState`.
    - `calculateChanges` sees those files missing from `targetState`, emits `RemoveFile(...)`, and **permanently deletes all learner-created files from disk** (leaving only `Main.java`)!
 
-#### Required Safe, Lossless Specification for Hyperskill Anywhere
+#### Required File-Preservation Specification for Hyperskill Anywhere
 
-Hyperskill Anywhere MUST **completely remove** the `withoutDeletedTemplateFiles` heuristic and enforce the **Lossless File Preservation Invariant**:
+Hyperskill Anywhere MUST remove the `withoutDeletedTemplateFiles` heuristic and enforce the **File Preservation Invariant**:
 
 > **Invariant**: A file on disk or in a `storage_v3` snapshot is **NEVER** silently dropped because it is absent from `task.taskFiles` (`task-info.yaml`) or because its content matches a previous snapshot.
 
@@ -1025,7 +1025,7 @@ Hyperskill Anywhere MUST **completely remove** the `withoutDeletedTemplateFiles`
 3. **Only Legal Case to Auto-Remove a Removed Author Template**: During an explicit **remote course update** (and NEVER during normal stage navigation), a file `p` may be removed ONLY if **all three** conditions hold:
    - `p` existed in `previousAuthorTemplates[stage]` (with `learner_created: false`), AND
    - `p` is absent from `newAuthorTemplates[stage]` (explicitly deleted by the course author), AND
-   - `diskBytes(p)` are byte-for-byte identical to `previousAuthorTemplates[stage][p]` (zero learner edits).
+   - `diskBytes(p)` are byte-for-byte identical to `previousAuthorTemplates[stage][p]` (no learner edits).
 4. **Explicit Deletion Only**: During stage switches, a learner-created file is removed from `task/` ONLY when:
    - Switching to another stage whose verified snapshot legitimately did not contain that file (and the file remains safely preserved in the originating stage's `storage_v3` commit!), OR
    - The user explicitly chose **Keep** or **Replace** in a conflict dialog with a clear preview listing every file that will be added/removed/modified.
@@ -1055,7 +1055,7 @@ val requests = taskFiles.mapNotNull { taskFile ->
 
 Additionally, `ApplyCodeAction.readLocalDocuments` throws `IllegalStateException("Check failed.")` if any file does not already exist on disk — making it completely impossible to restore a deleted file from the History Diff UI!
 
-#### Required Full Snapshot Union Diff & One-Click Restore Specification
+#### Required Snapshot Union Diff & Restore Specification
 
 ##### 1. Union Diff Computation
 
@@ -1088,7 +1088,7 @@ Algorithm:
    - `disk !== null && snap !== null && disk === snap` → **`UNCHANGED`**.
 6. Display a summary header (`+A added, ~M modified, -D deleted, =U unchanged`). **NEVER** report "Contents are identical" unless `A === 0 && M === 0 && D === 0`!
 
-##### 2. One-Click Restore Actions (Single File & Full Snapshot)
+##### 2. Restore Actions (Single File & Full Snapshot)
 
 Hyperskill Anywhere MUST provide two non-destructive, atomic restore operations:
 
@@ -1102,7 +1102,7 @@ Hyperskill Anywhere MUST provide two non-destructive, atomic restore operations:
 
 - **Action 2 — Restore Full Snapshot (`restoreSnapshotFromCommit(commitHash, options)`)**:
   - Options: `{ removeFilesNotInSnapshot: boolean }` (default `false` — "Restore & keep extra workspace files", with an explicit opt-in checkbox "Exact snapshot restore (delete files not in this commit)" showing the exact list of files to be deleted before confirming!).
-  1. Auto-save current workspace to `currentRef` first so the restore itself is 100% undoable.
+  1. Auto-save current workspace to `currentRef` first so the restore can be reverted.
   2. For every propagatable `(path, entry)` in `snapshot`: write file to `<lesson>/task/` (creating parent dirs as needed) and ensure it is registered in `task-info.yaml` (`learner_created: !isAuthorTemplate(task, path)`).
   3. If `options.removeFilesNotInSnapshot === true`: delete propagatable files in `diskMap \ snapshotMap` (cleaning empty parent dirs) and remove their learner-created entries from `task-info.yaml`.
   4. Leave current stage's non-propagatable test files untouched (unless user explicitly restores from the same stage and checks "Restore test files").
@@ -1182,12 +1182,12 @@ export interface HistoryPageResponse {
 
 ## 5. `storage_v3` Bidirectional Round-Trip Verification Checklist
 
-Before declaring the Hyperskill Anywhere storage engine production-ready, automated tests MUST pass every item below:
+Automated tests MUST pass every item below for the Hyperskill Anywhere storage engine:
 
 ### 5.1 Primitive Encoding Tests
 - [ ] **VarInt/VarLong boundaries**: Round-trip `0`, `1`, `191`, `192`, `193`, `255`, `1000`, `16383`, `104857600`, `1796716024351n`, and `BigInt(Date.now())`; assert exact byte arrays match Section 1.2 vectors (explicitly confirming 6-bit recursive encoding, NOT 6+7-bit `DataInputOutputUtilRt` and NOT LEB128).
 - [ ] **Modified UTF-8 edge cases**: Round-trip ASCII, embedded NUL (`"\u0000"` → `0xC0 0x80`), 2-byte BMP (`"é"`, `"Ж"`), 3-byte BMP (`"中"`, `"€"`), and 4-byte supplementary emoji (`"🚢"` → 6-byte CESU-8 surrogate pair `ED A0 BD ED BA A2`); assert length > 65,535 bytes throws `RangeError`.
-- [ ] **Zlib framing**: Confirm written object files start with RFC 1950 zlib header (`0x78 0x9C` at level 6) and reader seamlessly falls back to raw uncompressed bytes if given an uncompressed test fixture.
+- [ ] **Zlib framing**: Confirm written object files start with RFC 1950 zlib header (`0x78 0x9C` at level 6) and reader falls back to raw uncompressed bytes if given an uncompressed test fixture.
 
 ### 5.2 Object Serialization & Hashing Tests
 - [ ] **Blob `preferredHash` exact match**: Reproduce Vectors 1 & 2 byte-for-byte, confirming:
@@ -1201,15 +1201,15 @@ Before declaring the Hyperskill Anywhere storage engine production-ready, automa
 - [ ] **Snapshot deduplication**: Call `saveSnapshot` twice with identical `FileEntry` maps → second call returns `false` and creates no new commit; call `saveMergeSnapshot` with identical map → creates new merge commit with 2 parents `[targetRefCommit, currentRefCommit]`.
 
 ### 5.3 Live IntelliJ Interoperability Tests (Read-Only Fixture + Sandboxed Copy)
-- [ ] **IntelliJ → TypeScript (Read & Re-encode)**: Copy a real IntelliJ `.idea/frameworkLessonHistory/storage_v3/` into a temporary test sandbox; parse **100% of refs, `HEAD`, commits, snapshots, and blobs**; re-serialize every object and assert **0 hash mismatches and 0 uncompressed byte-for-byte mismatches**.
+- [ ] **IntelliJ → TypeScript (Read & Re-encode)**: Copy a real IntelliJ `.idea/frameworkLessonHistory/storage_v3/` into a temporary test sandbox; parse **all refs, `HEAD`, commits, snapshots, and blobs**; re-serialize every object and assert **0 hash mismatches and 0 uncompressed byte-for-byte mismatches**.
 - [ ] **TypeScript → IntelliJ (Write & Inspect)**: Using TypeScript `StorageV3`, perform:
   1. Initial stage snapshot + `HEAD` write.
   2. Auto-save commit with a newly created learner file + a binary file (Base64).
   3. Forward stage switch (First Visit) + Backward switch + Edit + Forward switch (Conflict Merge commit with 2 parents).
   4. Restore commit (`"Restore from <shortHash>"`).
-  - Verify with the real `hs-framework-storage.jar` (`FileBasedFrameworkStorage` invoked via JVM harness or IntelliJ IDEA open) that `getVersion() == 3`, `getHead()`, `getAllRefs()`, `getCommit()`, `getSnapshot()`, and `isAncestor()` all succeed with zero exceptions and identical contents/metadata.
+  - Verify with the real `hs-framework-storage.jar` (`FileBasedFrameworkStorage` invoked via JVM harness or IntelliJ IDEA open) that `getVersion() == 3`, `getHead()`, `getAllRefs()`, `getCommit()`, `getSnapshot()`, and `isAncestor()` all succeed without exceptions and with identical contents/metadata.
 
 ### 5.4 Regression Tests for Bugs A, B, and C
-- [ ] **Bug A Regression (Zero Silent Data Loss)**: Create 9 learner files not listed in Stage 1's `task-info.yaml`, save snapshot (with NO `learnerModified` metadata), switch Stage 5 → Stage 1 → Stage 5 → verify all 9 files survive intact in `storage_v3` AND on disk on Stage 5, AND `task-info.yaml` is self-healed with `learner_created: true`.
+- [ ] **Bug A Regression (No Silent File Deletion)**: Create 9 learner files not listed in Stage 1's `task-info.yaml`, save snapshot (with NO `learnerModified` metadata), switch Stage 5 → Stage 1 → Stage 5 → verify all 9 files survive intact in `storage_v3` AND on disk on Stage 5, AND `task-info.yaml` is self-healed with `learner_created: true`.
 - [ ] **Bug B Regression (Union Diff & Deleted-File Restore)**: Delete 9 learner files from disk, open Union Diff against prior snapshot → verify diff reports `9 DELETED, 0 ADDED, 0 MODIFIED` (NOT `"Contents are identical"`), and single-file + full-snapshot restore recreate all 9 files on disk, update `task-info.yaml`, and append a non-destructive restore commit.
-- [ ] **Bug C Regression (Unbounded History)**: Construct a synthetic DAG with 150+ commits including 10 merge commits → verify paginated history traversal reaches commit #1 (root) with zero dropped commits, accurate chronological ordering, and intact merge parent links.
+- [ ] **Bug C Regression (Paginated History)**: Construct a synthetic DAG with 150+ commits including 10 merge commits → verify paginated history traversal reaches commit #1 (root) with no dropped commits, accurate chronological ordering, and intact merge parent links.

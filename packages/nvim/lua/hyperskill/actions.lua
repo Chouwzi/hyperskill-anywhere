@@ -111,9 +111,9 @@ local function start_manual_login(on_done)
   end)
 end
 
----Login workflow with first-class Android Termux support.
----On Termux, offers safe 2-step manual OAuth (via `termux-open-url` + `vim.ui.input`) so
----Android killing background processes never breaks login, plus loopback OAuth & token import.
+---Login workflow with Android Termux support.
+---On Termux, offers 2-step manual OAuth (via `termux-open-url` + `vim.ui.input`) so
+---background suspension does not abort login, plus loopback OAuth & token import.
 ---@param opts? { manual?: boolean, code?: string, token?: string, on_done?: fun(err, data) }
 function M.login(opts)
   opts = opts or {}

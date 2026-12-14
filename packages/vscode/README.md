@@ -1,19 +1,19 @@
 # Hyperskill Anywhere for VS Code
 
-Lightweight, full-featured **Hyperskill Academy (JetBrains Academy)** integration for Visual Studio Code — **100% bidirectionally compatible** with IntelliJ IDEA's YAML v5 course format and `.idea/frameworkLessonHistory/storage_v3` snapshot engine.
+VS Code extension for **Hyperskill Academy (JetBrains Academy)** projects, reading and writing IntelliJ IDEA's YAML v5 course format and `.idea/frameworkLessonHistory/storage_v3` snapshots.
 
 ## Features
 
-- **Zero-Bloat Bundle**: Compiled with `esbuild` into a single lightweight `dist/extension.js` (no heavy `node_modules` shipped inside the `.vsix`).
-- **Fixes 3 IntelliJ HyperskillAcademy (`2026.23`) Bugs**:
-  1. **Lossless Stage Switching**: Never silently deletes learner-created files (`withoutDeletedTemplateFiles` removed); self-heals `learner_created: true` in `task-info.yaml` and commits a verified pre-switch snapshot before writing.
-  2. **Full Multi-File Union History Diff & One-Click Restore**: Expanding any commit in **History (Fixed Union Diff)** runs `(disk ∪ snapshot)` showing every `DELETED`, `MODIFIED`, `ADDED`, and `UNCHANGED` file. Clicking any file — even a `DELETED` file missing from disk — opens VS Code's native side-by-side Diff Editor via `hyperskill-snapshot://`, with one-click **Restore File** and **Restore Snapshot**.
-  3. **Unbounded Paginated History**: Browse hundreds of `storage_v3` commits with `"Load more commits..."` cursor pagination instead of IntelliJ's 20-commit DFS cutoff.
-- **Rich Activity Bar Views**:
-  - **Stages**: All project stages with pass/fail/active status icons and safe stage switching.
-  - **History (Fixed Union Diff)**: Paginated `storage_v3` DAG explorer, diff viewer, and atomic restore actions.
+- **Single-File Bundle**: Bundled with `esbuild` into `dist/extension.js` without shipping `node_modules` in the `.vsix` package.
+- **Fixes for 3 IntelliJ HyperskillAcademy (`2026.23`) Bugs**:
+  1. **Preserves Learner Files on Stage Switch**: Removes IntelliJ's `withoutDeletedTemplateFiles` filter, adds missing `learner_created: true` entries in `task-info.yaml`, and commits a verified pre-switch snapshot before writing.
+  2. **Union History Diff & Snapshot Restore**: Expanding a commit in **History (Fixed Union Diff)** runs `(disk ∪ snapshot)` showing `DELETED`, `MODIFIED`, `ADDED`, and `UNCHANGED` files. Selecting any file — including a `DELETED` file missing from disk — opens VS Code's side-by-side Diff Editor via `hyperskill-snapshot://`, with **Restore File** and **Restore Snapshot** actions.
+  3. **Paginated History**: Browse `storage_v3` commits beyond IntelliJ's 20-commit DFS cutoff using `"Load more commits..."` cursor pagination.
+- **Activity Bar Views**:
+  - **Stages**: Project stages with pass/fail/active status icons and stage switching.
+  - **History (Fixed Union Diff)**: Paginated `storage_v3` DAG explorer, diff viewer, and file/snapshot restore actions.
   - **Submissions**: Browse and diff remote Hyperskill submissions against your current workspace.
-- **Themed Task Panel Webview**:
+- **Task Panel Webview**:
   - **Description** (strict-CSP sanitized `task.html` styled with VS Code theme tokens + last check feedback), **Topics**, **Submissions**, and **History** tabs, plus **Check**, **Submit**, **Prev**, **Next**, and **Sync** buttons.
 - **Multi-Language Compilation Diagnostics**:
   - Failed local checks parse Java, Kotlin, Rust, Go, Python, TypeScript/JavaScript, and C/C++ compiler errors directly into VS Code's **Problems** tab.
@@ -32,7 +32,7 @@ Lightweight, full-featured **Hyperskill Academy (JetBrains Academy)** integratio
 | `Hyperskill: Open Task Panel` | Open the themed 4-tab Task Panel (Description, Topics, Submissions, History) |
 | `Hyperskill: Check Stage` | Run local stage tests (and optionally submit) + populate Problems diagnostics |
 | `Hyperskill: Submit Solution` | Check and submit solution directly to Hyperskill |
-| `Hyperskill: Next Stage` / `Previous Stage` / `Switch Stage` | Losslessly switch stages with optional conflict prompt (`keep` / `merge` / `replace`) |
+| `Hyperskill: Next Stage` / `Previous Stage` / `Switch Stage` | Switch stages while preserving learner-created files, with optional conflict prompt (`keep` / `merge` / `replace`) |
 | `Hyperskill: Sync with Hyperskill` | Refresh stage descriptions, completion flags, and canonical tests from Hyperskill |
 | `Hyperskill: Refresh` | Reload project metadata, stages, history, and submissions |
 | `Hyperskill: Load More History Commits` | Load the next cursor page of `storage_v3` commits |
@@ -58,6 +58,6 @@ npm install
 npm run build
 npm test
 
-# Package a lean .vsix
+# Package the .vsix
 npm run package -w hyperskill-anywhere
 ```

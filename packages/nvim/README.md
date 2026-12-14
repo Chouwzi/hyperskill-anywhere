@@ -1,19 +1,19 @@
 # `hyperskill.nvim`
 
-First-class **Neovim / LazyVim / Android Termux** client for **Hyperskill Anywhere**.
+Neovim / LazyVim plugin for **Hyperskill Anywhere** (desktop and Android Termux).
 
-Solve JetBrains Academy (Hyperskill) projects straight from Neovim with zero IntelliJ IDEA overhead while keeping 100% bidirectional on-disk compatibility (`course-info.yaml`, YAML v5, and `.idea/frameworkLessonHistory/storage_v3`).
+Work on JetBrains Academy (Hyperskill) projects from Neovim while keeping on-disk compatibility with IntelliJ IDEA (`course-info.yaml`, YAML v5, and `.idea/frameworkLessonHistory/storage_v3`).
 
-## Why `hyperskill.nvim`?
+## Features
 
-- **Non-blocking async architecture**: Powered by Neovim 0.10+ `vim.system` calling the `@hyperskill-anywhere/cli` (`hyperskill --json`) engine.
-- **LazyVim v14+ native**: Auto-detects **Snacks.picker**, **Telescope**, **fzf-lua**, or native `vim.ui.select`; registers `which-key` v3 `{ "<leader>h", group = "hyperskill" }` and a cached zero-blocking `lualine.nvim` component.
-- **Fixes 3 IntelliJ Hyperskill plugin bugs**:
-  1. **Lossless Stage Switching**: Never silently wipes learner-created files.
-  2. **Full Multi-File Union History Diff & Restore**: Displays every `[DELETED]`, `[ADDED]`, `[MODIFIED]`, and `[UNCHANGED]` file, opens side-by-side `vimdiff` even for deleted files, and restores a single file (`r`) or full snapshot (`R`) with automatic `:checktime` buffer reloading.
-  3. **Unbounded Paginated History**: Browse hundreds of `storage_v3` commits using `"Load more commits..."` (`nextCursor`) with no 20-commit cap.
+- **Async CLI execution**: Uses Neovim 0.10+ `vim.system` to invoke `@hyperskill-anywhere/cli` (`hyperskill --json`) without blocking the editor.
+- **LazyVim v14+ integration**: Auto-detects **Snacks.picker**, **Telescope**, **fzf-lua**, or built-in `vim.ui.select`; registers `which-key` v3 `{ "<leader>h", group = "hyperskill" }` and an async-cached `lualine.nvim` component.
+- **Fixes for 3 IntelliJ Hyperskill plugin bugs**:
+  1. **Preserves Learner Files on Stage Switch**: Keeps learner-created files instead of filtering them out during stage transitions.
+  2. **Union History Diff & Restore**: Lists `[DELETED]`, `[ADDED]`, `[MODIFIED]`, and `[UNCHANGED]` files across disk and snapshot, opens side-by-side `vimdiff` for deleted files, and restores a single file (`r`) or whole snapshot (`R`) with `:checktime` buffer reloading.
+  3. **Paginated History**: Traverse `storage_v3` commits beyond IntelliJ's 20-commit limit using `"Load more commits..."` (`nextCursor`).
 - **Compilation Error Quickfix Integration**: Failed checks parse Java, Kotlin, Rust, Go, Python, JS/TS, and C/C++ compiler diagnostics directly into Neovim's quickfix list.
-- **Android Termux First-Class**: Auto-detects Termux, provides resilient 2-step `--manual` browser OAuth (`termux-open-url` + `vim.ui.input` so Android killing background processes never breaks login), and auto-adapts split widths to floats on narrow tablet screens.
+- **Android Termux Support**: Detects Termux, supports 2-step `--manual` browser OAuth (`termux-open-url` + `vim.ui.input` with PKCE state persisted on disk so background suspension does not abort login), and switches splits to floating windows on narrow screens.
 
 ---
 
@@ -105,7 +105,7 @@ return {
 }
 ```
 
-> A full ready-to-import LazyVim spec is also bundled directly at `packages/nvim/lazy.lua`.
+> A LazyVim plugin spec is included at `packages/nvim/lazy.lua`.
 
 ---
 
@@ -116,8 +116,8 @@ return {
 | `<leader>hd` | `:Hyperskill desc` | Open Markdown stage description (`gx` opens topic links, `]s`/`[s` switches stage) |
 | `<leader>hc` | `:Hyperskill check` | Run local tests, submit result, show output panel & populate quickfix on compile errors |
 | `<leader>hs` | `:Hyperskill submit` | Submit solution directly to Hyperskill |
-| `<leader>hn` | `:Hyperskill next` | Switch to next stage (lossless propagation + `:checktime`) |
-| `<leader>hp` | `:Hyperskill prev` | Switch to previous stage (lossless restore + `:checktime`) |
+| `<leader>hn` | `:Hyperskill next` | Switch to next stage (preserves learner files + `:checktime`) |
+| `<leader>hp` | `:Hyperskill prev` | Switch to previous stage (preserves learner files + `:checktime`) |
 | `<leader>hg` | `:Hyperskill stages` | Interactive stages picker (`[✓]` / `[✗]` / `[ ]`) |
 | `<leader>hh` | `:Hyperskill history` | Paginated `storage_v3` history -> Union Diff -> side-by-side `vimdiff` & restore |
 | `<leader>hS` | `:Hyperskill submissions` | Browse & inspect past Hyperskill submissions |
@@ -132,7 +132,7 @@ return {
 1. Pick any commit from the paginated history browser (select `Load more commits...` to page further back).
 2. The **Snapshot Union Diff** panel shows every file across disk and snapshot (`[DELETED]`, `[ADDED]`, `[MODIFIED]`, `[UNCHANGED]`).
 3. Inside the diff panel:
-   - `<CR>` or `d` — Open a side-by-side `vimdiff` tab (even for deleted files!)
+   - `<CR>` or `d` — Open a side-by-side `vimdiff` tab (including deleted files)
    - `u` — View unified diff inline
    - `r` — Restore the file under cursor (creates an undoable restore commit + reloads buffers)
    - `R` — Restore the **entire snapshot** (with confirmation + reloads buffers)
