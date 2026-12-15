@@ -52,6 +52,13 @@ export interface ViewSubmissionCommandArg {
   fileName?: string;
 }
 
+export interface PullSubmissionCommandArg {
+  submission?: StepikBasedSubmission;
+  submissionId?: number;
+  stageIndex?: number;
+  solvedOnly?: boolean;
+}
+
 export interface SwitchStageCommandArg {
   stageIndex: number;
   title?: string;
@@ -60,6 +67,7 @@ export interface SwitchStageCommandArg {
 export interface TaskPanelData {
   project: LoadedProject;
   stage: LoadedStage;
+  latestActiveStage?: number;
   taskHtml: string;
   topics: Array<{ title: string; theory_id: number | null }>;
   submissions: StepikBasedSubmission[];

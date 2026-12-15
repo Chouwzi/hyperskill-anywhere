@@ -18,6 +18,7 @@ M._state = {
   stage_index = nil,
   stage_total = nil,
   stage_title = nil,
+  latest_active_stage = nil,
   status = nil,
   completed = false,
   last_refresh_ms = 0,
@@ -1067,8 +1068,10 @@ end
 
 ---Render a past Hyperskill submission with its code files.
 ---@param submission table
+---@param opts? { on_pull?: fun(submission: table) }
 ---@return integer bufnr, integer win
-function M.show_submission(submission)
+function M.show_submission(submission, opts)
+  opts = opts or {}
   M.setup_highlights()
   local bufnr = get_or_create_scratch("submission", "hyperskill://submission", "markdown")
 
@@ -1079,11 +1082,18 @@ function M.show_submission(submission)
     string.format("- **Time**: %s", tostring(submission.time or "")),
     string.format("- **Score**: %s", tostring(submission.score or "")),
   }
+  local highlights = {
+    { line = 0, group = "HyperskillHeader" },
+  }
 
   local fb = type(submission.feedback) == "table" and submission.feedback.message or submission.feedback
   if fb and tostring(fb) ~= "" then
     table.insert(lines, string.format("- **Feedback**: %s", tostring(fb)))
   end
+
+  table.insert(lines, "")
+  table.insert(lines, "Keys: `p` pull / apply this submission to workspace  •  `q` close")
+  table.insert(highlights, { line = #lines - 1, group = "HyperskillMuted" })
 
   if type(submission.files) == "table" and #submission.files > 0 then
     table.insert(lines, "")
@@ -1102,13 +1112,49 @@ function M.show_submission(submission)
   end
 
   table.insert(lines, "")
-  table.insert(lines, "`q` close")
+  table.insert(lines, "---")
+  table.insert(lines, "`p` pull / apply to workspace (with backup)  •  `q` close")
+  table.insert(highlights, { line = #lines - 1, group = "HyperskillMuted" })
 
-  set_scratch_lines(bufnr, lines)
+  set_scratch_lines(bufnr, lines, highlights)
   local win = open_float(bufnr, "Hyperskill Submission #" .. tostring(submission.id or "?"))
   bind_close_key(bufnr)
+
+  vim.keymap.set("n", "p", function()
+    if submission.id == nil then
+      cli.notify("Submission ID is missing; cannot pull submission.", vim.log.levels.WARN)
+      return
+    end
+    local fcount = type(submission.files) == "table" and #submission.files or 0
+    local scope = fcount > 0
+        and string.format("submission #%s (%d file(s))", tostring(submission.id), fcount)
+      or string.format("submission #%s", tostring(submission.id))
+    vim.ui.select({
+      "Yes — Pull and apply " .. scope .. " to workspace",
+      "No — Cancel",
+    }, {
+      prompt = "Confirm pull submission (saves a backup commit before updating files):",
+    }, function(choice)
+      if choice and choice:sub(1, 3) == "Yes" then
+        if opts.on_pull then
+          opts.on_pull(submission)
+        else
+          require("hyperskill.actions").pull_submission({ submission_id = submission.id })
+        end
+      end
+    end)
+  end, {
+    buffer = bufnr,
+    silent = true,
+    nowait = true,
+    desc = "Pull / apply this submission to workspace",
+  })
+
   return bufnr, win
 end
+
+---Alias for the Submission Code Viewer.
+M.open_submission_viewer = M.show_submission
 
 ---Render the current project status floating summary.
 ---@param status_data table
@@ -1140,6 +1186,20 @@ function M.show_status(status_data)
     )
   )
   table.insert(highlights, { line = #lines - 1, group = badge_hl })
+
+  if status_data.latestActiveStage and tonumber(status_data.latestActiveStage) then
+    local latest = tonumber(status_data.latestActiveStage)
+    local curr = tonumber(st.index)
+    if curr and latest ~= curr then
+      table.insert(
+        lines,
+        string.format("- **Latest Active Stage**: Stage %d (run `:Hyperskill latest` to jump)", latest)
+      )
+      table.insert(highlights, { line = #lines - 1, group = "HyperskillInfo" })
+    else
+      table.insert(lines, string.format("- **Latest Active Stage**: Stage %d", latest))
+    end
+  end
 
   if status_data.storageCommit and status_data.storageCommit ~= "" then
     table.insert(lines, string.format("- **Storage HEAD**: `%s`", tostring(status_data.storageCommit):sub(1, 12)))
@@ -1212,6 +1272,8 @@ function M.update_status_cache(payload)
       if payload.title then
         M._state.stage_title = payload.title
       end
+    elseif payload.switchedToStage then
+      M._state.stage_index = payload.switchedToStage
     elseif type(payload.currentStage) == "number" then
       M._state.stage_index = payload.currentStage
     end
@@ -1222,6 +1284,9 @@ function M.update_status_cache(payload)
       M._state.completed = payload.passed == true
       M._state.status = payload.status or (payload.passed and "Solved" or "Failed")
     end
+  end
+  if payload.latestActiveStage ~= nil then
+    M._state.latest_active_stage = payload.latestActiveStage
   end
   M._state.last_refresh_ms = (vim.uv or vim.loop).now()
 end
@@ -1234,6 +1299,7 @@ function M.clear_status_cache()
   M._state.stage_index = nil
   M._state.stage_total = nil
   M._state.stage_title = nil
+  M._state.latest_active_stage = nil
   M._state.status = nil
   M._state.completed = false
 end

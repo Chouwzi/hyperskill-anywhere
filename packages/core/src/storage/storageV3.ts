@@ -246,14 +246,24 @@ export class FileBasedStorageV3 implements StorageV3 {
     return decodeBlob(raw).entry;
   }
 
-  async saveSnapshotEntries(entries: Map<string, FileEntry>): Promise<string> {
+  private async saveSnapshotEntriesWithMap(
+    entries: Map<string, FileEntry>,
+  ): Promise<{ snapshotHash: string; snapshotMap: Map<string, string> }> {
     const snapshotMap = new Map<string, string>();
-    for (const [relPath, entry] of entries) {
+    const sortedKeys = Array.from(entries.keys()).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const relPath of sortedKeys) {
+      const entry = entries.get(relPath)!;
       const blobHash = await this.saveBlob(entry);
       snapshotMap.set(relPath, blobHash);
     }
     const { hash, rawBytes } = encodeSnapshot(snapshotMap);
-    return this.writeObject(hash, rawBytes);
+    const snapshotHash = await this.writeObject(hash, rawBytes);
+    return { snapshotHash, snapshotMap };
+  }
+
+  async saveSnapshotEntries(entries: Map<string, FileEntry>): Promise<string> {
+    const { snapshotHash } = await this.saveSnapshotEntriesWithMap(entries);
+    return snapshotHash;
   }
 
   async getSnapshotHashes(snapshotHash: string): Promise<Map<string, string>> {
@@ -305,16 +315,33 @@ export class FileBasedStorageV3 implements StorageV3 {
     message = '',
   ): Promise<boolean> {
     await this.init();
-    const snapshotHash = await this.saveSnapshotEntries(entries);
+    const { snapshotHash, snapshotMap } = await this.saveSnapshotEntriesWithMap(entries);
     const existingCommitHash = await this.resolveRef(ref);
     const parentCommitHash =
       existingCommitHash ?? (parentRef ? await this.resolveRef(parentRef) : null);
 
-    // Deduplication check (Section 1.5)
+    // Deduplication check (Section 1.5) — also tolerates different map insertion order
     if (existingCommitHash !== null && parentCommitHash !== null) {
       const parentCommit = await this.getCommit(parentCommitHash);
       if (parentCommit.snapshotHash === snapshotHash) {
         return false;
+      }
+      try {
+        const parentMap = await this.getSnapshotHashes(parentCommit.snapshotHash);
+        if (parentMap.size === snapshotMap.size) {
+          let identical = true;
+          for (const [k, v] of snapshotMap) {
+            if (parentMap.get(k) !== v) {
+              identical = false;
+              break;
+            }
+          }
+          if (identical) {
+            return false;
+          }
+        }
+      } catch {
+        // Proceed with writing commit if parent snapshot cannot be read
       }
     }
 

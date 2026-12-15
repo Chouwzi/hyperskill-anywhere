@@ -247,12 +247,16 @@ end
 
 ---Open / scaffold a Hyperskill project (interactive wizard if ID/URL is omitted).
 ---@param project_id_or_url? string
----@param opts? { dir?: string, stage?: integer|string, cd?: boolean, on_done?: fun(err, data) }
+---@param opts? { dir?: string, stage?: integer|string, no_submissions?: boolean, cd?: boolean, on_done?: fun(err, data) }
 function M.open(project_id_or_url, opts)
   opts = opts or {}
 
   local function execute_open(target_id, target_dir)
-    cli.open(target_id, { dir = target_dir, stage = opts.stage }, function(err, data)
+    cli.open(target_id, {
+      dir = target_dir,
+      stage = opts.stage,
+      no_submissions = opts.no_submissions,
+    }, function(err, data)
       if err then
         notify_err("Failed to open Hyperskill project", err)
         if opts.on_done then
@@ -261,13 +265,26 @@ function M.open(project_id_or_url, opts)
         return
       end
       ui.update_status_cache(data)
+
+      local restored_count = type(data.restoredFiles) == "table" and #data.restoredFiles
+        or (tonumber(data.restoredFiles) or 0)
+      local sub_note = ""
+      if data.loadedSubmissionId ~= nil then
+        local file_label = restored_count == 1 and "1 file" or string.format("%d files", restored_count)
+        sub_note = string.format(" (loaded submission #%s, %s restored)", tostring(data.loadedSubmissionId), file_label)
+      elseif restored_count > 0 then
+        local file_label = restored_count == 1 and "1 file" or string.format("%d files", restored_count)
+        sub_note = string.format(" (%s restored from server submission)", file_label)
+      end
+
       cli.notify(
         string.format(
-          "Opened '%s' (%s) at Stage %s/%s in %s",
+          "Opened '%s' (%s) at Stage %s/%s%s in %s",
           tostring(data.title or target_id),
           tostring(data.language or ""),
           tostring(data.currentStage or 1),
           tostring(data.totalStages or "?"),
+          sub_note,
           tostring(data.projectDir or "")
         ),
         vim.log.levels.INFO
@@ -408,11 +425,12 @@ local function refresh_desc_if_open(cwd)
   end
 end
 
----@param target integer|string Stage number, "next", or "prev"
+---@param target integer|string Stage number, "next", "prev", or "latest"
 ---@param opts? { strategy?: "keep"|"replace"|"merge", cwd?: string, on_done?: fun(err, data) }
 function M.switch(target, opts)
   opts = opts or {}
-  cli.switch(target, { strategy = opts.strategy, cwd = opts.cwd }, function(err, data)
+  local norm_target = type(target) == "string" and target:lower() or target
+  cli.switch(norm_target, { strategy = opts.strategy, cwd = opts.cwd }, function(err, data)
     if err then
       notify_err("Stage switch failed", err)
       if opts.on_done then
@@ -444,6 +462,15 @@ function M.switch(target, opts)
         ),
         vim.log.levels.WARN
       )
+    elseif norm_target == "latest" and data.fromStage ~= nil and data.fromStage == data.toStage then
+      cli.notify(
+        string.format(
+          "Already on latest active Stage %s: %s",
+          tostring(data.toStage),
+          tostring(data.title or "")
+        ),
+        vim.log.levels.INFO
+      )
     else
       cli.notify(
         string.format(
@@ -474,6 +501,12 @@ end
 ---@param opts? { strategy?: "keep"|"replace"|"merge", cwd?: string, on_done?: fun(err, data) }
 function M.prev(opts)
   return M.switch("prev", opts)
+end
+
+---Jump directly to the latest active stage (`switch latest`).
+---@param opts? { strategy?: "keep"|"replace"|"merge", cwd?: string, on_done?: fun(err, data) }
+function M.latest(opts)
+  return M.switch("latest", opts)
 end
 
 -- ============================================================================
@@ -540,7 +573,7 @@ function M.submit(opts)
   end)
 end
 
----@param opts? { limit?: integer, cwd?: string, on_done?: fun(err, data) }
+---@param opts? { limit?: integer, cwd?: string, on_done?: fun(err, data), on_pull_done?: fun(err, data) }
 function M.submissions(opts)
   opts = opts or {}
   cli.submissions({ limit = opts.limit, cwd = opts.cwd }, function(err, data)
@@ -553,8 +586,76 @@ function M.submissions(opts)
     end
 
     pickers.submissions(data, function(sub)
-      ui.show_submission(sub)
+      ui.show_submission(sub, {
+        on_pull = function(selected_sub)
+          local sub_id = selected_sub and selected_sub.id
+          if sub_id == nil then
+            cli.notify("Submission ID is missing; cannot pull submission.", vim.log.levels.WARN)
+            return
+          end
+          M.pull_submission({
+            submission_id = sub_id,
+            cwd = opts.cwd,
+            on_done = opts.on_pull_done,
+          })
+        end,
+      })
     end)
+
+    if opts.on_done then
+      opts.on_done(nil, data)
+    end
+  end)
+end
+
+---Pull a remote submission from Hyperskill and apply its visible source files to the workspace.
+---@param opts? integer|string|{ submission_id?: integer|string, submissionId?: integer|string, stage?: integer|string, solved_only?: boolean, cwd?: string, on_done?: fun(err, data) }
+---@param extra_opts? { stage?: integer|string, solved_only?: boolean, cwd?: string, on_done?: fun(err, data) }
+function M.pull_submission(opts, extra_opts)
+  if type(opts) == "number" or type(opts) == "string" then
+    local sub_id = opts
+    opts = vim.tbl_extend("force", {}, extra_opts or {}, { submission_id = sub_id })
+  else
+    opts = opts or {}
+  end
+
+  local req_sub_id = opts.submission_id or opts.submissionId
+  cli.pull_submission({
+    submission_id = req_sub_id,
+    stage = opts.stage,
+    solved_only = opts.solved_only,
+    cwd = opts.cwd,
+  }, function(err, data)
+    if err then
+      notify_err("Pull submission failed", err)
+      if opts.on_done then
+        opts.on_done(err, nil)
+      end
+      return
+    end
+
+    M.reload_buffers()
+    ui.update_status_cache(data)
+    ui.refresh_status_cache({ force = true, cwd = opts.cwd })
+    refresh_desc_if_open(opts.cwd)
+
+    local sub_id = data.submissionId or req_sub_id or "?"
+    local files_count = type(data.filesWritten) == "table" and #data.filesWritten
+      or (tonumber(data.filesWritten) or 0)
+    local file_label = files_count == 1 and "1 file" or string.format("%d files", files_count)
+    local backup_short = data.backupCommitHash
+        and tostring(data.backupCommitHash) ~= ""
+        and tostring(data.backupCommitHash):sub(1, 7)
+      or nil
+
+    local msg = string.format("Pulled submission #%s (%s)", tostring(sub_id), file_label)
+    if backup_short then
+      msg = msg .. "; backup saved as " .. backup_short
+    end
+    if data.fromStageIndex and data.stageIndex and data.fromStageIndex ~= data.stageIndex then
+      msg = msg .. string.format(" [Stage %s -> Stage %s]", tostring(data.fromStageIndex), tostring(data.stageIndex))
+    end
+    cli.notify(msg, vim.log.levels.INFO)
 
     if opts.on_done then
       opts.on_done(nil, data)
@@ -763,10 +864,14 @@ end
 -- Sync & Doctor
 -- ============================================================================
 
----@param opts? { cwd?: string, on_done?: fun(err, data) }
+---@param opts? { pull_submissions?: boolean, latest?: boolean, cwd?: string, on_done?: fun(err, data) }
 function M.sync(opts)
   opts = opts or {}
-  cli.sync({ cwd = opts.cwd }, function(err, data)
+  cli.sync({
+    pull_submissions = opts.pull_submissions,
+    latest = opts.latest,
+    cwd = opts.cwd,
+  }, function(err, data)
     if err then
       notify_err("Sync failed", err)
       if opts.on_done then
@@ -775,12 +880,55 @@ function M.sync(opts)
       return
     end
 
+    local files_written = type(data.filesWritten) == "table" and #data.filesWritten
+      or (tonumber(data.filesWritten) or 0)
+    local stage_changed = data.switchedToStage ~= nil
+    local pulled = data.pulledSubmissionId ~= nil
+    local count = type(data.updatedStages) == "table" and #data.updatedStages
+      or (tonumber(data.updatedStages) or 0)
+
+    local prev_stage = ui._state.stage_index
     M.reload_buffers()
+    ui.update_status_cache(data)
     ui.refresh_status_cache({ force = true, cwd = opts.cwd })
 
-    local count = type(data.updatedStages) == "table" and #data.updatedStages or (tonumber(data.updatedStages) or 0)
-    local msg = data.message and data.message ~= "" and data.message
+    if stage_changed or pulled then
+      refresh_desc_if_open(opts.cwd)
+    end
+
+    local details = {}
+    if stage_changed then
+      table.insert(details, "switched to Stage " .. tostring(data.switchedToStage))
+    elseif
+      data.latestActiveStage ~= nil
+      and prev_stage ~= nil
+      and tonumber(data.latestActiveStage) ~= tonumber(prev_stage)
+    then
+      table.insert(
+        details,
+        string.format("Stage %s is active on server (run :Hyperskill latest)", tostring(data.latestActiveStage))
+      )
+    end
+
+    if pulled then
+      local file_label = files_written == 1 and "1 file" or string.format("%d files", files_written)
+      table.insert(
+        details,
+        string.format("pulled submission #%s (%s)", tostring(data.pulledSubmissionId), file_label)
+      )
+    end
+
+    local base_msg = (data.message and data.message ~= "") and data.message
       or string.format("Synced project (%d stage(s) updated)", count)
+
+    local extra = {}
+    for _, d in ipairs(details) do
+      if base_msg:lower():find(d:lower(), 1, true) == nil then
+        table.insert(extra, d)
+      end
+    end
+
+    local msg = #extra > 0 and (base_msg .. " — " .. table.concat(extra, "; ")) or base_msg
     cli.notify(msg, vim.log.levels.INFO)
 
     if opts.on_done then

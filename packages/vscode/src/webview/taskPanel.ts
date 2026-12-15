@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import type * as vscode from 'vscode';
 import {
   extractSubmissionFeedbackMessage,
+  getLatestActiveStageIndex,
   type SnapshotDiffResult,
   type StepikBasedSubmission,
 } from '@hyperskill-anywhere/core';
@@ -15,6 +16,7 @@ export type TaskPanelInboundMessage =
   | { type: 'submit' }
   | { type: 'prevStage' }
   | { type: 'nextStage' }
+  | { type: 'jumpToLatestStage' }
   | { type: 'sync' }
   | { type: 'login' }
   | { type: 'switchTab'; tab: TaskPanelTab }
@@ -24,7 +26,8 @@ export type TaskPanelInboundMessage =
   | { type: 'diffFile'; commitHash: string; path: string }
   | { type: 'restoreFile'; commitHash: string; path: string }
   | { type: 'restoreCommit'; commitHash: string }
-  | { type: 'viewSubmission'; submissionId: number };
+  | { type: 'viewSubmission'; submissionId: number }
+  | { type: 'pullSubmission'; submissionId?: number };
 
 export function createCspNonce(): string {
   return randomBytes(16).toString('base64');
@@ -162,6 +165,9 @@ export function renderTaskPanelHtml(
   const totalStages = project.stages.length;
   const hasPrev = stage.index > 1;
   const hasNext = stage.index < totalStages;
+  const latestActiveStage =
+    data.latestActiveStage ?? getLatestActiveStageIndex(project.stages, submissions);
+  const showLatestStageBtn = latestActiveStage !== stage.index;
   const sanitizedDescription = sanitizeTaskHtml(taskHtml);
 
   const feedbackHtml = stage.taskInfo.feedback?.message
@@ -196,15 +202,20 @@ export function renderTaskPanelHtml(
           .join('\n')}</ul>`
       : '<p class="muted">No stage topics recorded in <code>course-remote-info.yaml</code>. Run <strong>Sync</strong> to fetch latest metadata.</p>';
 
+  const submissionsToolbarHtml = `<div class="submissions-toolbar">
+        <button class="btn-primary btn-sm" data-action="pullLatestSubmission">⬇ Pull Latest Submission</button>
+        <span class="muted">Writes visible source files after backing up current workspace files in History.</span>
+      </div>`;
+
   const submissionsHtml = !isAuthenticated
     ? `<div class="empty-state">
-        <p>Sign in to Hyperskill to view remote submissions for Stage ${stage.index}.</p>
+        <p>Sign in to Hyperskill to view or pull remote submissions for Stage ${stage.index}.</p>
         <button class="btn-primary" data-action="login">Sign In to Hyperskill</button>
       </div>`
     : submissions.length === 0
-      ? '<p class="muted">No remote submissions found for this stage yet.</p>'
-      : `<table class="data-table">
-          <thead><tr><th>ID</th><th>Status</th><th>Time</th><th>Feedback</th><th>Action</th></tr></thead>
+      ? `${submissionsToolbarHtml}<p class="muted">No remote submissions found for this stage yet.</p>`
+      : `${submissionsToolbarHtml}<table class="data-table">
+          <thead><tr><th>ID</th><th>Status</th><th>Time</th><th>Feedback</th><th>Actions</th></tr></thead>
           <tbody>${submissions
             .map((sub: StepikBasedSubmission) => {
               const fb = extractSubmissionFeedbackMessage(sub).split(/\r?\n/)[0]?.slice(0, 100) ?? '';
@@ -214,7 +225,10 @@ export function renderTaskPanelHtml(
                 <td>${renderStatusBadge(sub.status ?? 'unknown')}</td>
                 <td class="mono">${escapeHtml(timeStr)}</td>
                 <td>${escapeHtml(fb || '—')}</td>
-                <td><button class="btn-sm" data-action="viewSubmission" data-submission-id="${sub.id}">View</button></td>
+                <td class="actions-cell">
+                  <button class="btn-sm" data-action="viewSubmission" data-submission-id="${sub.id}">View</button>
+                  <button class="btn-secondary btn-sm" data-action="pullSubmission" data-submission-id="${sub.id}">Pull to Workspace</button>
+                </td>
               </tr>`;
             })
             .join('\n')}</tbody>
@@ -529,6 +543,13 @@ export function renderTaskPanelHtml(
       max-width: 100%;
       height: auto;
     }
+    .submissions-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
     .empty-state {
       padding: 20px;
       text-align: center;
@@ -550,6 +571,7 @@ export function renderTaskPanelHtml(
       <button class="btn-secondary" data-action="submit">☁ Submit</button>
       <button class="btn-secondary" data-action="prevStage" ${hasPrev ? '' : 'disabled'}>← Prev</button>
       <button class="btn-secondary" data-action="nextStage" ${hasNext ? '' : 'disabled'}>Next →</button>
+      ${showLatestStageBtn ? `<button class="btn-secondary" data-action="jumpToLatestStage">⏭ Latest Stage (${escapeHtml(String(latestActiveStage))})</button>` : ''}
       <button class="btn-secondary" data-action="sync">↻ Sync</button>
     </div>
     <nav class="tabs" role="tablist">
@@ -623,6 +645,10 @@ export function renderTaskPanelHtml(
             vscode.postMessage({ type: 'restoreCommit', commitHash: target.dataset.commit || '' });
           } else if (action === 'viewSubmission') {
             vscode.postMessage({ type: 'viewSubmission', submissionId: Number(target.dataset.submissionId || '0') });
+          } else if (action === 'pullSubmission') {
+            vscode.postMessage({ type: 'pullSubmission', submissionId: Number(target.dataset.submissionId || '0') });
+          } else if (action === 'pullLatestSubmission') {
+            vscode.postMessage({ type: 'pullSubmission' });
           } else {
             vscode.postMessage({ type: action });
           }

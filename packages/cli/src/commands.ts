@@ -12,14 +12,17 @@ import {
   extractSubmissionFeedbackMessage,
   findProjectRoot,
   getCommitHistoryPage,
+  getLatestActiveStageIndex,
   htmlToMarkdown,
   HyperskillApiClient,
   HyperskillApiError,
   HyperskillAuthError,
   isTermuxEnvironment,
   loadProject,
+  NoRemoteSubmissionsError,
   normalizeRelPath,
   openUrlInBrowser,
+  pullSubmissionFromRemote,
   readTaskWorkspaceFiles,
   restoreFromCommit,
   scaffoldProjectFromApi,
@@ -92,20 +95,23 @@ Commands:
   login [--manual] [--code <code_or_url>] [--token <access_token>]
   logout
   whoami
-  open <projectIdOrUrl> [--dir <targetDir>] [--stage <n>]
+  open <projectIdOrUrl> [--dir <targetDir>] [--stage <n>] [--no-submissions]
   status
   desc [--stage <n>] [--raw-html]
   stages
-  switch <stageNumber> [--strategy keep|replace|merge]
+  switch <stageNumber|latest> [--strategy keep|replace|merge]
+  latest [--strategy keep|replace|merge]
   next [--strategy keep|replace|merge]
   prev [--strategy keep|replace|merge]
   check [--no-submit]
   submit
   submissions [--limit <n>]
+  pull-submission [submissionId] [--stage <n>] [--solved-only]
+  pull [submissionId] [--stage <n>] [--solved-only]
   history [--limit <n>] [--cursor <hash>] [--stage <n|all>] [--search <q>]
   diff <commitHash> [--file <relPath>] [--include-tests]
   restore <commitHash> [--file <relPath>...] [--all] [--exact]
-  sync
+  sync [--pull-submissions] [--latest] [--strategy keep|replace|merge]
   doctor
 `;
 
@@ -132,6 +138,9 @@ function mapErrorCode(err: unknown): { code: string; message: string } {
   }
   if (err instanceof HyperskillApiError) {
     return { code: `API_HTTP_${err.status}`, message: err.message };
+  }
+  if (err instanceof NoRemoteSubmissionsError) {
+    return { code: err.code, message: err.message };
   }
   if (err instanceof RangeError) {
     return { code: 'OUT_OF_RANGE', message: err.message };
@@ -404,14 +413,20 @@ export async function runCli(argv: string[], ioOverride?: Partial<CliIo>): Promi
       case 'open': {
         const target = parsed.positionals[0];
         if (!target) {
-          throw new Error('Usage: hyperskill open <projectIdOrUrl> [--dir <targetDir>] [--stage <n>]');
+          throw new Error(
+            'Usage: hyperskill open <projectIdOrUrl> [--dir <targetDir>] [--stage <n>] [--no-submissions]',
+          );
         }
         const dir = getStringFlag(parsed.flags, 'dir');
         const stage = getIntFlag(parsed.flags, 'stage');
-        io.stderr(`Fetching Hyperskill project ${target}...\n`);
+        const noSubmissions = getBoolFlag(parsed.flags, 'no-submissions');
+        if (!parsed.json) {
+          io.stderr(`Fetching Hyperskill project ${target}...\n`);
+        }
         const res = await scaffoldProjectFromApi(api, target, {
           targetDir: dir ? path.resolve(parsed.cwd, dir) : undefined,
           initialStage: stage,
+          loadSubmissions: !noSubmissions,
         });
         const data = {
           projectDir: res.projectDir,
@@ -420,15 +435,23 @@ export async function runCli(argv: string[], ioOverride?: Partial<CliIo>): Promi
           language: res.language,
           currentStage: res.currentStage,
           totalStages: res.totalStages,
+          loadedSubmissionId: res.loadedSubmissionId,
+          restoredFiles: res.restoredFiles,
         };
-        return emitSuccess(data, () =>
-          [
+        return emitSuccess(data, () => {
+          const lines = [
             `${s.green('✓ Opened project')} ${s.bold(data.title)} (#${data.projectId})`,
             `  Directory: ${s.cyan(data.projectDir)}`,
             `  Language:  ${data.language}`,
             `  Stage:     ${data.currentStage}/${data.totalStages}`,
-          ].join('\n'),
-        );
+          ];
+          if (data.loadedSubmissionId !== null) {
+            lines.push(
+              `  Loaded:    submission #${data.loadedSubmissionId} (${data.restoredFiles.length} file(s))`,
+            );
+          }
+          return lines.join('\n');
+        });
       }
 
       case 'status': {
@@ -470,6 +493,7 @@ export async function runCli(argv: string[], ioOverride?: Partial<CliIo>): Promi
           }
         }
 
+        const latestActiveStage = getLatestActiveStageIndex(project.stages);
         const data = {
           projectDir: project.projectRoot,
           projectTitle: project.courseInfo.title,
@@ -487,6 +511,7 @@ export async function runCli(argv: string[], ioOverride?: Partial<CliIo>): Promi
                 completed: stage.completed,
               }
             : null,
+          latestActiveStage,
           files,
           storageCommit,
         };
@@ -500,6 +525,11 @@ export async function runCli(argv: string[], ioOverride?: Partial<CliIo>): Promi
             lines.push(
               `Stage:   ${s.bold(`[${data.currentStage.index}/${data.currentStage.total}] ${data.currentStage.title}`)}  ${formatStatusBadge(data.currentStage.status, s)}`,
             );
+            if (data.latestActiveStage !== data.currentStage.index) {
+              lines.push(
+                `Latest:  stage ${data.latestActiveStage}/${data.currentStage.total} ${s.dim('(run "hyperskill switch latest" to jump there)')}`,
+              );
+            }
           }
           if (data.storageCommit) {
             lines.push(`Commit:  ${s.yellow(data.storageCommit.slice(0, 7))} ${s.dim(`(${stage?.storageRef})`)}`);
@@ -564,6 +594,7 @@ export async function runCli(argv: string[], ioOverride?: Partial<CliIo>): Promi
       }
 
       case 'switch':
+      case 'latest':
       case 'next':
       case 'prev': {
         const project = await loadProject(parsed.cwd);
@@ -574,18 +605,26 @@ export async function runCli(argv: string[], ioOverride?: Partial<CliIo>): Promi
         const strategy = rawStrategy as ConflictStrategy;
 
         let targetStage: number;
-        if (parsed.command === 'next') {
+        if (parsed.command === 'latest') {
+          targetStage = getLatestActiveStageIndex(project.stages);
+        } else if (parsed.command === 'next') {
           targetStage = project.currentStageIndex + 1;
         } else if (parsed.command === 'prev') {
           targetStage = project.currentStageIndex - 1;
         } else {
           const arg = parsed.positionals[0];
           if (!arg) {
-            throw new Error('Usage: hyperskill switch <stageNumber> [--strategy keep|replace|merge]');
+            throw new Error(
+              'Usage: hyperskill switch <stageNumber|latest> [--strategy keep|replace|merge]',
+            );
           }
-          targetStage = Number.parseInt(arg, 10);
-          if (Number.isNaN(targetStage)) {
-            throw new Error(`Invalid stage number: "${arg}"`);
+          if (arg.toLowerCase() === 'latest') {
+            targetStage = getLatestActiveStageIndex(project.stages);
+          } else {
+            targetStage = Number.parseInt(arg, 10);
+            if (Number.isNaN(targetStage)) {
+              throw new Error(`Invalid stage number: "${arg}"`);
+            }
           }
         }
 
@@ -847,11 +886,96 @@ export async function runCli(argv: string[], ioOverride?: Partial<CliIo>): Promi
         });
       }
 
+      case 'pull-submission':
+      case 'pull': {
+        const project = await loadProject(parsed.cwd);
+        if (!io.api) {
+          await auth.getValidAccessToken();
+        }
+        const rawSubId = parsed.positionals[0];
+        let submissionId: number | undefined;
+        if (rawSubId !== undefined) {
+          submissionId = Number.parseInt(rawSubId, 10);
+          if (Number.isNaN(submissionId) || submissionId <= 0) {
+            throw new Error(`Invalid submission ID: "${rawSubId}"`);
+          }
+        }
+        const stageIndex = getIntFlag(parsed.flags, 'stage');
+        const solvedOnly = getBoolFlag(parsed.flags, 'solved-only');
+
+        const res = await pullSubmissionFromRemote(api, project, {
+          submissionId,
+          stageIndex,
+          solvedOnly,
+        });
+
+        const data = {
+          submissionId: res.submissionId,
+          stageIndex: res.stageIndex,
+          fromStageIndex: res.fromStageIndex,
+          status: res.status,
+          time: res.time,
+          filesWritten: res.filesWritten,
+          backupCommitHash: res.backupCommitHash,
+          newCommitHash: res.newCommitHash,
+        };
+
+        return emitSuccess(data, () => {
+          const fromNote =
+            data.fromStageIndex !== data.stageIndex
+              ? ` (from stage ${data.fromStageIndex})`
+              : '';
+          const lines = [
+            `${s.green('✓ Pulled submission')} #${data.submissionId} (${data.status}) into stage ${data.stageIndex}${fromNote}`,
+            `  Files written: ${data.filesWritten.length}`,
+            `  Backup commit: ${data.backupCommitHash ? s.yellow(data.backupCommitHash.slice(0, 7)) : s.dim('none')}`,
+            `  New commit:    ${s.yellow(data.newCommitHash.slice(0, 7))}`,
+          ];
+          for (const f of data.filesWritten) {
+            lines.push(`  • ${f}`);
+          }
+          return lines.join('\n');
+        });
+      }
+
       case 'sync': {
         const project = await loadProject(parsed.cwd);
-        await auth.getValidAccessToken();
-        const res = await syncProjectWithRemote(api, project);
-        return emitSuccess(res, () => `${s.green('✓')} ${res.message}`);
+        if (!io.api) {
+          await auth.getValidAccessToken();
+        }
+        const pullSubmissions = getBoolFlag(parsed.flags, 'pull-submissions');
+        const jumpToLatest = getBoolFlag(parsed.flags, 'latest');
+        const rawStrategy = getStringFlag(parsed.flags, 'strategy') ?? 'keep';
+        if (!['keep', 'replace', 'merge'].includes(rawStrategy)) {
+          throw new Error(`Invalid --strategy "${rawStrategy}" (expected keep, replace, or merge)`);
+        }
+        const strategy = rawStrategy as ConflictStrategy;
+
+        const res = await syncProjectWithRemote(api, project, {
+          pullSubmissions,
+          jumpToLatest,
+          strategy,
+        });
+        const data = {
+          updatedStages: res.updatedStages,
+          latestActiveStage: res.latestActiveStage,
+          switchedToStage: res.switchedToStage,
+          pulledSubmissionId: res.pulledSubmissionId,
+          filesWritten: res.filesWritten,
+          message: res.message,
+        };
+        return emitSuccess(data, () => {
+          const lines = [`${s.green('✓')} ${data.message}`];
+          if (data.switchedToStage !== null) {
+            lines.push(`  Switched to stage ${data.switchedToStage}`);
+          }
+          if (data.pulledSubmissionId !== null) {
+            lines.push(
+              `  Pulled submission #${data.pulledSubmissionId} (${data.filesWritten.length} file(s))`,
+            );
+          }
+          return lines.join('\n');
+        });
       }
 
       case 'doctor': {

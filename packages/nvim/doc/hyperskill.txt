@@ -30,6 +30,9 @@ three JetBrains plugin bugs:
     single-key restore.
   - Paginated history browsing with cursor-based "Load more..." traversal
     without a 20-commit cutoff.
+  - Opens projects on the latest active stage with server submissions loaded
+    automatically, plus explicit `:Hyperskill pull-submission` and
+    `:Hyperskill latest` workflows.
 
 ==============================================================================
 2. REQUIREMENTS                                      *hyperskill-requirements*
@@ -69,7 +72,7 @@ Call `require("hyperskill").setup(opts)` with any overrides:
         open_cmd = "termux-open-url",
         prefer_manual_login = true,
       },
-      auto_reload_buffers = true,    -- Run :checktime after switch/restore/sync
+      auto_reload_buffers = true,    -- Run :checktime after switch/pull/restore/sync
       save_before_check = true,      -- Write modified buffers before :check
       history_page_size = 50,
     })
@@ -83,20 +86,23 @@ with tab-completion:
     :Hyperskill login [--manual] [--code <url_or_code>] [--token <tok>]
     :Hyperskill logout
     :Hyperskill whoami
-    :Hyperskill open [<projectIdOrUrl>] [--dir <dir>] [--stage <n>]
+    :Hyperskill open [<projectIdOrUrl>] [--dir <dir>] [--stage <n>] [--no-submissions]
     :Hyperskill status
     :Hyperskill desc [--stage <n>] [--raw-html] [--float|--vsplit]
     :Hyperskill stages
-    :Hyperskill switch [<n>] [--strategy keep|replace|merge]
+    :Hyperskill switch [<n>|latest] [--strategy keep|replace|merge]
     :Hyperskill next [--strategy keep|replace|merge]
     :Hyperskill prev [--strategy keep|replace|merge]
+    :Hyperskill latest [--strategy keep|replace|merge]
     :Hyperskill check [--no-submit]
     :Hyperskill submit
     :Hyperskill submissions [--limit <n>]
+    :Hyperskill pull-submission [<submissionId>] [--stage <n>] [--solved-only]
+    :Hyperskill pull [<submissionId>] [--stage <n>] [--solved-only]
     :Hyperskill history [--limit <n>] [--cursor <hash>] [--stage <n>] [--search <q>]
     :Hyperskill diff [<commitHash>] [--file <relPath>]
     :Hyperskill restore <commitHash> [--file <relPath>...] [--all] [--force]
-    :Hyperskill sync
+    :Hyperskill sync [--pull-submissions] [--latest]
     :Hyperskill doctor
 
 ==============================================================================
@@ -109,9 +115,11 @@ Default Normal-mode mappings (when `keymaps = true`):
     <leader>hs      Submit solution directly
     <leader>hn      Switch to next stage
     <leader>hp      Switch to previous stage
+    <leader>hL      Jump directly to the latest active stage
     <leader>hg      Open stages picker
     <leader>hh      Open paginated history -> union diff -> restore viewer
-    <leader>hS      Browse past Hyperskill submissions
+    <leader>hS      Browse past Hyperskill submissions (press `p` to pull)
+    <leader>hP      Pull latest remote submission from Hyperskill server
     <leader>ho      Open / scaffold a Hyperskill project (interactive wizard)
     <leader>hl      Login (Termux-aware OAuth flow)
     <leader>hi      Show project status summary
@@ -126,6 +134,11 @@ Inside the Check Results buffer:
     q               Close panel
     f               Open quickfix list (`:copen`) for compilation errors
     c               Re-run check
+
+Inside the Submission Code Viewer buffer:
+    p               Pull and apply this submission to workspace (with confirmation
+                    and automatic backup commit in `storage_v3`)
+    q               Close panel
 
 ==============================================================================
 6. HISTORY, UNION DIFF & RESTORE                          *hyperskill-history*

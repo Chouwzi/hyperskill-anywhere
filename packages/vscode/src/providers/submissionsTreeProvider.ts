@@ -221,6 +221,7 @@ export class SubmissionsTreeProvider implements vscode.TreeDataProvider<Submissi
         {
           kind: 'info',
           label: 'No remote submissions for this stage yet',
+          description: 'Use Pull Submission in toolbar to pull from an earlier stage',
         },
       ];
     }
@@ -301,6 +302,7 @@ export class SubmissionsTreeProvider implements vscode.TreeDataProvider<Submissi
         timeStr ? `- Submitted: \`${timeStr}\`` : '',
         `- Files: ${files.map((f) => `\`${f.name}\``).join(', ') || '*(none)*'}`,
         feedback ? `- Feedback: ${feedback.slice(0, 300)}` : '',
+        '- Use inline Pull Submission icon to apply visible files to workspace (backs up current files in History first).',
       ]
         .filter(Boolean)
         .join('\n'),

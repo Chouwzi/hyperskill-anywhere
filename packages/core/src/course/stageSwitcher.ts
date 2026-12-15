@@ -21,6 +21,7 @@ import {
   isNonPropagatableFile,
   readTaskWorkspaceFiles,
 } from './project';
+import { isProjectRootBuildOrConfigFile } from './submissionHelpers';
 import type {
   ConflictStrategy,
   LoadedProject,
@@ -133,6 +134,7 @@ async function selfHealTaskInfoFiles(
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
   for (const relPath of sortedPaths) {
+    if (isProjectRootBuildOrConfigFile(relPath)) continue;
     if (!existing.has(relPath)) {
       stage.taskInfo.files.push({
         name: relPath,
@@ -155,10 +157,16 @@ function buildFullSnapshot(
   propagatable: Map<string, string>,
   nonPropagatable: Map<string, FileEntry>,
   testDirs: string[],
+  existingSnapshot?: Map<string, FileEntry> | null,
 ): Map<string, FileEntry> {
   const full = new Map<string, FileEntry>();
   for (const [relPath, content] of propagatable) {
-    full.set(relPath, buildFileEntryForTaskFile(relPath, content, stage.taskInfo, testDirs));
+    const existing = existingSnapshot?.get(relPath);
+    const learnerModified = existing ? hasLearnerModification(existing) : false;
+    full.set(
+      relPath,
+      buildFileEntryForTaskFile(relPath, content, stage.taskInfo, testDirs, learnerModified),
+    );
   }
   for (const [relPath, entry] of nonPropagatable) {
     full.set(relPath, entry);
@@ -190,6 +198,7 @@ export async function autoSaveCurrentStage(
   const nonPropagatable = new Map<string, FileEntry>();
 
   for (const [relPath, content] of diskFiles) {
+    if (isProjectRootBuildOrConfigFile(relPath)) continue;
     if (isNonPropagatableFile(relPath, stage.taskInfo, testDirs)) {
       nonPropagatable.set(
         relPath,
@@ -212,7 +221,14 @@ export async function autoSaveCurrentStage(
 
   await selfHealTaskInfoFiles(stage, propagatable.keys(), new Set(authorTemplates.keys()));
 
-  const fullSnapshot = buildFullSnapshot(stage, propagatable, nonPropagatable, testDirs);
+  const existingSnapshot = await project.storage.getSnapshot(stage.storageRef);
+  const fullSnapshot = buildFullSnapshot(
+    stage,
+    propagatable,
+    nonPropagatable,
+    testDirs,
+    existingSnapshot,
+  );
   const commitMsg = message ?? `Auto-save changes for '${stage.title}'`;
   const saved = await project.storage.saveSnapshot(
     stage.storageRef,
@@ -313,6 +329,8 @@ export async function switchStage(
   let propagationActive: boolean | null = null;
   const stepDelta = targetStageIndex > fromStage ? 1 : -1;
   let activeIndex = fromStage;
+  const originRef = project.stages[fromStage - 1]?.storageRef ?? null;
+  let originModifiedInJump = false;
 
   while (activeIndex !== targetStageIndex) {
     const nextIndex = activeIndex + stepDelta;
@@ -337,6 +355,7 @@ export async function switchStage(
     const diskPropagatable = new Map<string, string>();
     const diskNonPropagatable = new Map<string, FileEntry>();
     for (const [relPath, content] of diskFiles) {
+      if (isProjectRootBuildOrConfigFile(relPath)) continue;
       if (isNonPropagatableFile(relPath, currentStage.taskInfo, testDirs)) {
         diskNonPropagatable.set(
           relPath,
@@ -387,13 +406,17 @@ export async function switchStage(
         diskPropagatable,
         currentNonPropagatable,
         testDirs,
+        storedCurrentFull,
       );
-      await project.storage.saveSnapshot(
+      const savedOrigin = await project.storage.saveSnapshot(
         currentRef,
         fullCurrentSnap,
         getParentRefForStage(project, currentStage.index),
         `Save changes before navigating from '${currentStage.title}' to '${targetStage.title}'`,
       );
+      if (activeIndex === fromStage && savedOrigin) {
+        originModifiedInJump = true;
+      }
       // Pre-write safety verification: confirm commit exists and is readable
       const verifiedHash = await project.storage.resolveRef(currentRef);
       if (!verifiedHash) {
@@ -433,9 +456,12 @@ export async function switchStage(
     }
 
     // Determine branch
-    const isAncestor = targetHasStorage
+    let isAncestor = targetHasStorage
       ? await project.storage.isRefAncestor(currentRef, targetRef)
       : false;
+    if (!isAncestor && targetHasStorage && stepDelta > 0 && originRef && !originModifiedInJump) {
+      isAncestor = await project.storage.isRefAncestor(originRef, targetRef);
+    }
 
     const propagate = project.propagateFilesOnNavigation;
     let desiredPropagatable: Map<string, string>;
@@ -688,12 +714,13 @@ export async function switchStage(
     }
 
     // 7. Save target snapshot on forward navigation when no merge commit was created
-    if (stepDelta > 0 && !mergeCommitCreated) {
+    if (stepDelta > 0 && !mergeCommitCreated && !(targetHasStorage && isAncestor)) {
       const finalTargetSnap = buildFullSnapshot(
         targetStage,
         desiredPropagatable,
         targetNonPropagatable,
         testDirs,
+        storedTargetFull,
       );
       await project.storage.saveSnapshot(
         targetRef,

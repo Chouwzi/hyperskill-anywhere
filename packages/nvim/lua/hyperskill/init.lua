@@ -25,9 +25,12 @@ M.SUBCOMMANDS = {
   "switch",
   "next",
   "prev",
+  "latest",
   "check",
   "submit",
   "submissions",
+  "pull-submission",
+  "pull",
   "history",
   "diff",
   "restore",
@@ -37,16 +40,20 @@ M.SUBCOMMANDS = {
 
 M.SUBCOMMAND_FLAGS = {
   login = { "--manual", "--code", "--token" },
-  open = { "--dir", "--stage" },
+  open = { "--dir", "--stage", "--no-submissions" },
   desc = { "--stage", "--raw-html", "--float", "--vsplit" },
   switch = { "--strategy" },
   next = { "--strategy" },
   prev = { "--strategy" },
+  latest = { "--strategy" },
   check = { "--no-submit" },
   submissions = { "--limit" },
+  ["pull-submission"] = { "--stage", "--solved-only" },
+  pull = { "--stage", "--solved-only" },
   history = { "--limit", "--cursor", "--stage", "--search" },
   diff = { "--file" },
   restore = { "--file", "--all", "--force" },
+  sync = { "--pull-submissions", "--latest" },
 }
 
 local DEFAULT_KEYMAPS = {
@@ -55,9 +62,11 @@ local DEFAULT_KEYMAPS = {
   { key = "s", action = "submit", desc = "Hyperskill: Submit solution" },
   { key = "n", action = "next", desc = "Hyperskill: Next stage" },
   { key = "p", action = "prev", desc = "Hyperskill: Previous stage" },
+  { key = "L", action = "latest", desc = "Hyperskill: Jump to latest active stage" },
   { key = "g", action = "stages", desc = "Hyperskill: Stages picker" },
   { key = "h", action = "history", desc = "Hyperskill: History / Diff / Restore" },
   { key = "S", action = "submissions", desc = "Hyperskill: Past submissions" },
+  { key = "P", action = "pull_submission", desc = "Hyperskill: Pull latest submission" },
   { key = "o", action = "open", desc = "Hyperskill: Open project" },
   { key = "l", action = "login", desc = "Hyperskill: Login" },
   { key = "i", action = "status", desc = "Hyperskill: Project status" },
@@ -151,6 +160,10 @@ local BOOL_FLAGS = {
   ["--manual"] = "manual",
   ["--raw-html"] = "raw_html",
   ["--no-submit"] = "no_submit",
+  ["--no-submissions"] = "no_submissions",
+  ["--solved-only"] = "solved_only",
+  ["--pull-submissions"] = "pull_submissions",
+  ["--latest"] = "latest",
   ["--all"] = "all",
   ["--force"] = "force",
 }
@@ -241,7 +254,9 @@ function M.dispatch(fargs)
     actions.stages(opts)
   elseif sub == "switch" then
     if pos[1] then
-      actions.switch(tonumber(pos[1]) or pos[1], opts)
+      local raw = tostring(pos[1])
+      local target = raw:lower() == "latest" and "latest" or (tonumber(raw) or raw)
+      actions.switch(target, opts)
     else
       actions.stages(opts)
     end
@@ -249,12 +264,19 @@ function M.dispatch(fargs)
     actions.next(opts)
   elseif sub == "prev" then
     actions.prev(opts)
+  elseif sub == "latest" then
+    actions.latest(opts)
   elseif sub == "check" then
     actions.check(opts)
   elseif sub == "submit" then
     actions.submit(opts)
   elseif sub == "submissions" then
     actions.submissions(opts)
+  elseif sub == "pull-submission" or sub == "pull" then
+    if pos[1] then
+      opts.submission_id = tonumber(pos[1]) or pos[1]
+    end
+    actions.pull_submission(opts)
   elseif sub == "history" then
     actions.history(opts)
   elseif sub == "diff" then
@@ -297,10 +319,17 @@ function M.complete(arg_lead, cmd_line)
     end, { "keep", "replace", "merge" })
   end
 
-  local flags = M.SUBCOMMAND_FLAGS[sub] or {}
-  return vim.tbl_filter(function(f)
-    return vim.startswith(f, arg_lead)
-  end, flags)
+  local candidates = {}
+  if sub == "switch" and ((#parts == 2 and ends_with_space) or (#parts == 3 and not ends_with_space)) then
+    table.insert(candidates, "latest")
+  end
+  for _, flag in ipairs(M.SUBCOMMAND_FLAGS[sub] or {}) do
+    table.insert(candidates, flag)
+  end
+
+  return vim.tbl_filter(function(c)
+    return vim.startswith(c, arg_lead)
+  end, candidates)
 end
 
 -- Public action convenience exports
@@ -314,9 +343,11 @@ M.stages = actions.stages
 M.switch = actions.switch
 M.next = actions.next
 M.prev = actions.prev
+M.latest = actions.latest
 M.check = actions.check
 M.submit = actions.submit
 M.submissions = actions.submissions
+M.pull_submission = actions.pull_submission
 M.history = actions.history
 M.diff = actions.diff
 M.restore = actions.restore

@@ -11,12 +11,15 @@ import {
   createFileEntry,
   CredentialStore,
   FileBasedStorageV3,
+  HyperskillApiClient,
   writeCourseInfoFile,
   writeCourseRemoteInfoFile,
   writeLessonInfoFile,
   writeTaskInfoFile,
   writeTaskRemoteInfoFile,
+  type FetchLike,
   type FileEntry,
+  type StepikBasedSubmission,
 } from '@hyperskill-anywhere/core';
 import { runCli, type CliEnvelope } from '../src';
 
@@ -156,7 +159,11 @@ async function createSandboxCliProject(): Promise<{ root: string; initialCommit:
   return { root, initialCommit };
 }
 
-async function execJsonCli(args: string[], auth?: AuthManager): Promise<{ exitCode: number; json: CliEnvelope; stderr: string }> {
+async function execJsonCli(
+  args: string[],
+  auth?: AuthManager,
+  api?: HyperskillApiClient,
+): Promise<{ exitCode: number; json: CliEnvelope; stderr: string }> {
   let stdout = '';
   let stderr = '';
   const outcome = await runCli([...args, '--json'], {
@@ -164,6 +171,7 @@ async function execJsonCli(args: string[], auth?: AuthManager): Promise<{ exitCo
     stderr: (s) => { stderr += s; },
     isTty: false,
     auth,
+    api,
   });
   // Verify stdout is strictly a single valid JSON object!
   const parsed = JSON.parse(stdout.trim()) as CliEnvelope;
@@ -185,6 +193,7 @@ describe('CLI --json contract tests', () => {
       assert.equal(d.projectTitle, 'Sandbox Battle');
       assert.equal(d.projectId, 383);
       assert.equal(d.language, 'Java');
+      assert.equal(d.latestActiveStage, 2);
       assert.equal(d.storageCommit, initialCommit);
       const cur = d.currentStage as Record<string, unknown>;
       assert.equal(cur.index, 2);
@@ -430,5 +439,324 @@ describe('CLI --json contract tests', () => {
     const doc = await execJsonCli(['doctor', '--cwd', sandbox], auth);
     assert.equal(doc.exitCode, 0);
     assert.equal(doc.json.ok, true);
+  });
+
+  it('validates open, switch latest, latest, pull-submission (pull), and sync --pull-submissions --latest CLI JSON contracts', async () => {
+    const stages = [
+      { id: 2281, step: 35304, title: 'Stage 1' },
+      { id: 2282, step: 35305, title: 'Stage 2' },
+      { id: 2283, step: 35306, title: 'Stage 3' },
+      { id: 2284, step: 35307, title: 'Stage 4' },
+      { id: 2285, step: 35308, title: 'Stage 5' },
+      { id: 2286, step: 35309, title: 'Stage 6' },
+    ];
+    let completedFlags = [true, true, true, true, true, false];
+    const submissions: StepikBasedSubmission[] = [
+      {
+        id: 5001,
+        attempt: 501,
+        step: 35308,
+        status: 'correct',
+        time: '2026-12-14T10:00:00Z',
+        reply: {
+          score: '1',
+          solution: [
+            { name: 'src/game/Main.java', text: 'package game;\nclass Main { /* s5 */ }\n', is_visible: true },
+            { name: 'src/game/Board.java', text: 'package game;\nclass Board { /* s5 */ }\n', is_visible: true },
+          ],
+        },
+      },
+      {
+        id: 6001,
+        attempt: 601,
+        step: 35309,
+        status: 'correct',
+        time: '2026-12-15T01:00:00Z',
+        reply: {
+          score: '1',
+          solution: [
+            { name: 'src/game/Main.java', text: 'package game;\nclass Main { /* s6-correct */ }\n', is_visible: true },
+            { name: 'src/game/Board.java', text: 'package game;\nclass Board { /* s6-correct */ }\n', is_visible: true },
+          ],
+        },
+      },
+      {
+        id: 6002,
+        attempt: 602,
+        step: 35309,
+        status: 'rejected',
+        time: '2026-12-15T02:00:00Z',
+        reply: {
+          score: '0',
+          solution: [
+            { name: 'src/game/Main.java', text: 'package game;\nclass Main { /* s6-wip */ }\n', is_visible: true },
+            { name: 'src/game/Board.java', text: 'package game;\nclass Board { /* s6-wip */ }\n', is_visible: true },
+            { name: 'src/game/Player.java', text: 'package game;\nclass Player { /* s6-wip */ }\n', is_visible: true },
+            { name: 'test/Tests.java', text: '// should never overwrite\n', is_visible: false },
+          ],
+        },
+      },
+    ];
+
+    const cfgDir = await makeTempDir('hs-cli-remote-cfg-');
+    const store = new CredentialStore(cfgDir);
+    await store.saveCredentials({
+      accessToken: 'cli-mock-tok',
+      refreshToken: 'cli-mock-ref',
+      expiresAt: Math.floor(Date.now() / 1000) + 7200,
+      user: { id: 777, fullname: 'CLI Learner', username: 'clilearner' },
+    });
+
+    const fetchImpl: FetchLike = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/profiles/current') {
+        return new Response(
+          JSON.stringify({ profiles: [{ id: 777, fullname: 'CLI Learner', email: 'c@example.com', is_guest: false, project: 383 }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/api/projects/383') {
+        return new Response(
+          JSON.stringify({
+            projects: [{
+              id: 383,
+              title: 'CLI Battle',
+              description: 'CLI test project',
+              ide_files: 'https://hyperskill.org/api/projects/383/additional-files/additional_files.json',
+              use_ide: true,
+              language: 'java',
+              environment: null,
+              is_template_based: false,
+            }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/api/stages') {
+        return new Response(
+          JSON.stringify({
+            meta: { page: 1, has_next: false, has_previous: false },
+            stages: stages.map((s, idx) => ({ ...s, is_completed: completedFlags[idx] })),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/api/steps') {
+        return new Response(
+          JSON.stringify({
+            meta: { page: 1, has_next: false, has_previous: false },
+            steps: stages.map((s, idx) => ({
+              id: s.step,
+              position: idx + 1,
+              lesson: 1,
+              progress: null,
+              cost: 0,
+              updated_at: '2026-12-15T00:00:00Z',
+              title: s.title,
+              check_profile: null,
+              is_next: false,
+              is_completed: completedFlags[idx],
+              is_recommended: false,
+              is_remote_tested: false,
+              framework: null,
+              topic: null,
+              topic_theory: null,
+              block: {
+                name: 'pycharm',
+                text: `<p>${s.title}</p>`,
+                video: null,
+                feedback_correct: null,
+                feedback_wrong: null,
+                options: {
+                  task_type: 'edu',
+                  files: [
+                    { name: 'src/game/Main.java', is_visible: true, text: `// starter ${s.id}\n` },
+                    { name: 'test/Tests.java', is_visible: true, text: `// canonical tests ${s.id}\n` },
+                  ],
+                },
+              },
+            })),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname.endsWith('/additional_files.json')) {
+        return new Response(JSON.stringify({ additional_files: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.pathname === '/api/topics') {
+        return new Response(
+          JSON.stringify({ meta: { page: 1, has_next: false, has_previous: false }, topics: [] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/api/submissions') {
+        const stepSet = new Set(
+          (url.searchParams.get('step') ?? '')
+            .split(',')
+            .map((v) => Number.parseInt(v, 10))
+            .filter((n) => !Number.isNaN(n)),
+        );
+        return new Response(
+          JSON.stringify({
+            meta: { page: 1, has_next: false, has_previous: false },
+            submissions: submissions.filter((s) => typeof s.step === 'number' && stepSet.has(s.step)),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      const m = url.pathname.match(/^\/api\/submissions\/(\d+)$/);
+      if (m) {
+        const sub = submissions.find((s) => s.id === Number.parseInt(m[1], 10));
+        if (!sub) return new Response('Not found', { status: 404 });
+        return new Response(JSON.stringify({ submissions: [sub] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+
+    const auth = new AuthManager({ store, fetchImpl });
+    const api = new HyperskillApiClient({ auth, fetchImpl });
+
+    // 1. `open` auto-selects Stage 6 and loads latest submission #6002
+    const openDir = await makeTempDir('hs-cli-open-auto-');
+    const openRes = await execJsonCli(['open', '383', '--dir', openDir], auth, api);
+    assert.equal(openRes.exitCode, 0);
+    assert.equal(openRes.json.ok, true);
+    if (openRes.json.ok) {
+      const d = openRes.json.data as {
+        projectId: number;
+        currentStage: number;
+        totalStages: number;
+        loadedSubmissionId: number | null;
+        restoredFiles: string[];
+      };
+      assert.equal(d.projectId, 383);
+      assert.equal(d.currentStage, 6);
+      assert.equal(d.totalStages, 6);
+      assert.equal(d.loadedSubmissionId, 6002);
+      assert.deepEqual(d.restoredFiles, ['src/game/Board.java', 'src/game/Main.java', 'src/game/Player.java']);
+    }
+
+    // 2. `open --no-submissions --stage 1` starts on Stage 1 with blank template
+    const openNoSubDir = await makeTempDir('hs-cli-open-nosub-');
+    const openNoSubRes = await execJsonCli(
+      ['open', '383', '--dir', openNoSubDir, '--stage', '1', '--no-submissions'],
+      auth,
+      api,
+    );
+    assert.equal(openNoSubRes.exitCode, 0);
+    assert.equal(openNoSubRes.json.ok, true);
+    if (openNoSubRes.json.ok) {
+      const d = openNoSubRes.json.data as {
+        currentStage: number;
+        loadedSubmissionId: number | null;
+        restoredFiles: string[];
+      };
+      assert.equal(d.currentStage, 1);
+      assert.equal(d.loadedSubmissionId, null);
+      assert.deepEqual(d.restoredFiles, []);
+    }
+
+    // 3. `status` reports currentStage=1 and latestActiveStage=6
+    const stRes = await execJsonCli(['status', '--cwd', openNoSubDir], auth, api);
+    assert.equal(stRes.exitCode, 0);
+    assert.equal(stRes.json.ok, true);
+    if (stRes.json.ok) {
+      const d = stRes.json.data as { currentStage: { index: number }; latestActiveStage: number };
+      assert.equal(d.currentStage.index, 1);
+      assert.equal(d.latestActiveStage, 6);
+    }
+
+    // 4. `switch latest` jumps cleanly from Stage 1 -> Stage 6 in ONE call!
+    const swLatestRes = await execJsonCli(['switch', 'latest', '--cwd', openNoSubDir], auth, api);
+    assert.equal(swLatestRes.exitCode, 0);
+    assert.equal(swLatestRes.json.ok, true);
+    if (swLatestRes.json.ok) {
+      const d = swLatestRes.json.data as { fromStage: number; toStage: number };
+      assert.equal(d.fromStage, 1);
+      assert.equal(d.toStage, 6);
+    }
+
+    // Switch back to Stage 1 and verify `latest` command alias jumps 1 -> 6 too
+    await execJsonCli(['switch', '1', '--cwd', openNoSubDir], auth, api);
+    const latestAliasRes = await execJsonCli(['latest', '--cwd', openNoSubDir], auth, api);
+    assert.equal(latestAliasRes.exitCode, 0);
+    assert.equal(latestAliasRes.json.ok, true);
+    if (latestAliasRes.json.ok) {
+      const d = latestAliasRes.json.data as { fromStage: number; toStage: number };
+      assert.equal(d.fromStage, 1);
+      assert.equal(d.toStage, 6);
+    }
+
+    // 5. `pull-submission` and `pull` alias JSON contract
+    const pullRes = await execJsonCli(['pull-submission', '--cwd', openNoSubDir], auth, api);
+    assert.equal(pullRes.exitCode, 0);
+    assert.equal(pullRes.json.ok, true);
+    if (pullRes.json.ok) {
+      const d = pullRes.json.data as {
+        submissionId: number;
+        stageIndex: number;
+        fromStageIndex: number;
+        status: string;
+        time: string;
+        filesWritten: string[];
+        backupCommitHash: string | null;
+        newCommitHash: string;
+      };
+      assert.equal(d.submissionId, 6002);
+      assert.equal(d.stageIndex, 6);
+      assert.equal(d.fromStageIndex, 6);
+      assert.equal(d.status, 'rejected');
+      assert.equal(d.time, '2026-12-15T02:00:00Z');
+      assert.deepEqual(d.filesWritten, ['src/game/Board.java', 'src/game/Main.java', 'src/game/Player.java']);
+      assert.ok(d.backupCommitHash && d.backupCommitHash.length === 64);
+      assert.equal(d.newCommitHash.length, 64);
+    }
+
+    // `pull --solved-only` selects #6001
+    const pullSolvedRes = await execJsonCli(['pull', '--solved-only', '--cwd', openNoSubDir], auth, api);
+    assert.equal(pullSolvedRes.exitCode, 0);
+    assert.equal(pullSolvedRes.json.ok, true);
+    if (pullSolvedRes.json.ok) {
+      const d = pullSolvedRes.json.data as { submissionId: number; status: string };
+      assert.equal(d.submissionId, 6001);
+      assert.equal(d.status, 'correct');
+    }
+
+    // 6. `sync --pull-submissions --latest` from Stage 1 jumps to Stage 6 and pulls submission #6002
+    completedFlags = [false, false, false, false, false, false];
+    const syncDir = await makeTempDir('hs-cli-sync-');
+    await execJsonCli(['open', '383', '--dir', syncDir, '--no-submissions'], auth, api);
+    completedFlags = [true, true, true, true, true, false];
+
+    const syncRes = await execJsonCli(
+      ['sync', '--pull-submissions', '--latest', '--cwd', syncDir],
+      auth,
+      api,
+    );
+    assert.equal(syncRes.exitCode, 0);
+    assert.equal(syncRes.json.ok, true);
+    if (syncRes.json.ok) {
+      const d = syncRes.json.data as {
+        updatedStages: number[];
+        latestActiveStage: number;
+        switchedToStage: number | null;
+        pulledSubmissionId: number | null;
+        filesWritten: string[];
+        message: string;
+      };
+      // Stages 1..5 completed via API flag; Stage 6 also marked completed via submission #6001 (status='correct')
+      assert.deepEqual(d.updatedStages, [1, 2, 3, 4, 5, 6]);
+      assert.equal(d.latestActiveStage, 6);
+      assert.equal(d.switchedToStage, 6);
+      assert.equal(d.pulledSubmissionId, 6002);
+      assert.deepEqual(d.filesWritten, ['src/game/Board.java', 'src/game/Main.java', 'src/game/Player.java']);
+      assert.ok(d.message.includes('Synced'));
+    }
   });
 });

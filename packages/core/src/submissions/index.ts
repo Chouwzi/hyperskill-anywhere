@@ -17,6 +17,7 @@ import {
 import {
   autoSaveCurrentStage,
   formatHyperskillDate,
+  isProjectRootBuildOrConfigFile,
   recreateCanonicalTestFiles,
   writeCourseRemoteInfoFile,
   writeTaskInfoFile,
@@ -138,6 +139,7 @@ export async function collectSolutionFiles(
 
   for (const tf of stage.taskInfo.files) {
     const norm = normalizeRelPath(tf.name);
+    if (isProjectRootBuildOrConfigFile(norm)) continue;
     const absPath = path.join(project.taskDirPath, norm);
     if (!fsSync.existsSync(absPath)) continue;
     if (tf.is_binary || shouldEncodeBinaryByPath(norm)) continue;

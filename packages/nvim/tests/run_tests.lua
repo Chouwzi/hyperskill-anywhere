@@ -40,6 +40,14 @@ local function wait_for(predicate, timeout_ms)
   assert_true(ok, "Timed out waiting for async callback")
 end
 
+local function flush_scheduled()
+  local flushed = false
+  vim.schedule(function()
+    flushed = true
+  end)
+  wait_for(function() return flushed end)
+end
+
 local function test(name, fn)
   local ok, err = pcall(fn)
   if ok then
@@ -136,15 +144,15 @@ test("all Lua modules load without syntax or runtime errors", function()
   assert_eq(spec[3].optional, true)
 end)
 
-test("setup registers default <leader>h keymaps and command completion covers all 18 subcommands", function()
+test("setup registers default <leader>h keymaps without collisions and command completion covers all 21 subcommands", function()
   hyperskill.setup({ picker = "select" })
   local all_subs = hyperskill.complete("", "Hyperskill ")
-  assert_eq(#all_subs, 18, "Should complete all 18 subcommands")
+  assert_eq(#all_subs, 21, "Should complete all 21 subcommands")
 
   local expected_subs = {
     "login", "logout", "whoami", "open", "status", "desc", "stages",
-    "switch", "next", "prev", "check", "submit", "submissions",
-    "history", "diff", "restore", "sync", "doctor",
+    "switch", "next", "prev", "latest", "check", "submit", "submissions",
+    "pull-submission", "pull", "history", "diff", "restore", "sync", "doctor",
   }
   for _, sub in ipairs(expected_subs) do
     assert_true(vim.tbl_contains(all_subs, sub), "Missing subcommand completion: " .. sub)
@@ -156,20 +164,64 @@ test("setup registers default <leader>h keymaps and command completion covers al
   assert_true(vim.tbl_contains(strategies, "replace"))
   assert_true(vim.tbl_contains(strategies, "merge"))
 
-  -- Verify keymaps exist
+  -- New subcommand & flag completions
+  local switch_first = hyperskill.complete("", "Hyperskill switch ")
+  assert_true(vim.tbl_contains(switch_first, "latest"), "switch should complete 'latest'")
+  assert_true(vim.tbl_contains(switch_first, "--strategy"), "switch should complete '--strategy'")
+  local switch_lat = hyperskill.complete("lat", "Hyperskill switch lat")
+  assert_eq(#switch_lat, 1)
+  assert_eq(switch_lat[1], "latest")
+
+  local latest_flags = hyperskill.complete("", "Hyperskill latest ")
+  assert_true(vim.tbl_contains(latest_flags, "--strategy"), "latest should complete '--strategy'")
+  local latest_strat = hyperskill.complete("", "Hyperskill latest --strategy ")
+  assert_eq(#latest_strat, 3)
+
+  local pull_sub_flags = hyperskill.complete("", "Hyperskill pull-submission ")
+  assert_true(vim.tbl_contains(pull_sub_flags, "--stage"))
+  assert_true(vim.tbl_contains(pull_sub_flags, "--solved-only"))
+
+  local pull_alias_flags = hyperskill.complete("", "Hyperskill pull ")
+  assert_true(vim.tbl_contains(pull_alias_flags, "--stage"))
+  assert_true(vim.tbl_contains(pull_alias_flags, "--solved-only"))
+
+  local sync_flags = hyperskill.complete("--", "Hyperskill sync --")
+  assert_true(vim.tbl_contains(sync_flags, "--pull-submissions"))
+  assert_true(vim.tbl_contains(sync_flags, "--latest"))
+
+  local open_flags = hyperskill.complete("--", "Hyperskill open 125 --")
+  assert_true(vim.tbl_contains(open_flags, "--no-submissions"))
+
+  -- Verify keymaps exist and have no collisions across init.lua and lazy.lua
   local maps = vim.api.nvim_get_keymap("n")
   local found_desc = false
   local found_hist = false
+  local found_latest = false
+  local found_pull = false
   for _, m in ipairs(maps) do
     if m.desc == "Hyperskill: Task description" then
       found_desc = true
-    end
-    if m.desc == "Hyperskill: History / Diff / Restore" then
+    elseif m.desc == "Hyperskill: History / Diff / Restore" then
       found_hist = true
+    elseif m.desc == "Hyperskill: Jump to latest active stage" then
+      found_latest = true
+    elseif m.desc == "Hyperskill: Pull latest submission" then
+      found_pull = true
     end
   end
   assert_true(found_desc, "Expected <leader>hd keymap")
   assert_true(found_hist, "Expected <leader>hh keymap")
+  assert_true(found_latest, "Expected <leader>hL keymap")
+  assert_true(found_pull, "Expected <leader>hP keymap")
+
+  local lazy_spec = dofile(plugin_root .. "/lazy.lua")
+  local seen_lazy_keys = {}
+  for _, k in ipairs(lazy_spec[1].keys) do
+    assert_true(not seen_lazy_keys[k[1]], "Duplicate keymap in lazy.lua: " .. tostring(k[1]))
+    seen_lazy_keys[k[1]] = k[2]
+  end
+  assert_eq(seen_lazy_keys["<leader>hL"], "<cmd>Hyperskill latest<cr>")
+  assert_eq(seen_lazy_keys["<leader>hP"], "<cmd>Hyperskill pull-submission<cr>")
 end)
 
 -- ============================================================================
@@ -989,6 +1041,538 @@ test("Hyperskill command dispatch parses flags and runs open wizard cleanly", fu
   assert_true(has_arg(calls[1].cmd, "open"))
   assert_true(has_arg(calls[1].cmd, "125"))
   assert_eq(flag_val(calls[1].cmd, "--dir"), vim.fs.dirname(temp_root))
+end)
+
+test("open reports opened stage, loadedSubmissionId, restoredFiles, and forwards --no-submissions", function()
+  clear_notifications()
+  local runner, calls = make_mock_runner(function(cmd)
+    if has_arg(cmd, "open") then
+      return {
+        ok = true,
+        data = {
+          projectDir = temp_root,
+          projectId = 125,
+          title = "Battleship with Java",
+          language = "Java",
+          currentStage = 6,
+          totalStages = 6,
+          loadedSubmissionId = 994422,
+          restoredFiles = { "src/battleship/Main.java", "src/battleship/Board.java", "src/battleship/Ship.java" },
+        },
+      }
+    end
+    return { ok = true, data = {} }
+  end)
+  cli.set_runner(runner)
+
+  local done1 = false
+  actions.open("125", {
+    dir = vim.fs.dirname(temp_root),
+    cd = false,
+    on_done = function(err, data)
+      assert_eq(err, nil)
+      assert_eq(data.currentStage, 6)
+      assert_eq(data.loadedSubmissionId, 994422)
+      done1 = true
+    end,
+  })
+  wait_for(function() return done1 end)
+
+  local found_open_msg = false
+  for _, n in ipairs(notifications) do
+    if n.msg:find("Stage 6/6", 1, true)
+      and n.msg:find("loaded submission #994422", 1, true)
+      and n.msg:find("3 files restored", 1, true)
+    then
+      found_open_msg = true
+    end
+  end
+  assert_true(found_open_msg, "Expected open notification with stage, loadedSubmissionId, and restored file count")
+  assert_eq(ui._state.stage_index, 6)
+  assert_eq(ui._state.stage_total, 6)
+
+  -- Verify --no-submissions flag forwarding via options and :Hyperskill dispatch
+  local done2 = false
+  actions.open("125", {
+    no_submissions = true,
+    cd = false,
+    on_done = function(err)
+      assert_eq(err, nil)
+      done2 = true
+    end,
+  })
+  wait_for(function() return done2 end)
+  assert_true(has_arg(calls[2].cmd, "--no-submissions"), "Expected --no-submissions flag in CLI argv")
+end)
+
+test("pull_submission invokes pull-submission CLI, reloads buffers, refreshes cache/desc, and notifies backup hash", function()
+  clear_notifications()
+  local desc_refreshes = 0
+  local runner, calls = make_mock_runner(function(cmd)
+    if has_arg(cmd, "pull-submission") then
+      return {
+        ok = true,
+        data = {
+          submissionId = 776655,
+          stageIndex = 6,
+          fromStageIndex = 5,
+          status = "correct",
+          time = "2026-12-14T10:15:00Z",
+          filesWritten = { "src/battleship/Main.java", "src/battleship/Board.java" },
+          backupCommitHash = "abcdef1234567890",
+          newCommitHash = "9876543210fedcba",
+        },
+      }
+    elseif has_arg(cmd, "desc") then
+      desc_refreshes = desc_refreshes + 1
+      return {
+        ok = true,
+        data = {
+          stageIndex = 6,
+          stageId = 668,
+          stepId = 10597,
+          title = "Add multiplayer option",
+          status = "Unchecked",
+          markdown = "Updated description",
+        },
+      }
+    elseif has_arg(cmd, "status") then
+      return {
+        ok = true,
+        data = {
+          projectDir = temp_root,
+          projectTitle = "Battleship with Java",
+          latestActiveStage = 6,
+          currentStage = { index = 6, total = 6, title = "Add multiplayer option", status = "Unchecked", completed = false },
+        },
+      }
+    end
+    return { ok = true, data = {} }
+  end)
+  cli.set_runner(runner)
+
+  -- Open description panel first so we can verify pull_submission refreshes it
+  local desc_open_done = false
+  actions.desc({
+    cwd = temp_root,
+    layout = "float",
+    on_done = function() desc_open_done = true end,
+  })
+  wait_for(function() return desc_open_done end)
+  local before_desc = desc_refreshes
+
+  local done = false
+  actions.pull_submission({
+    submission_id = 776655,
+    stage = 6,
+    solved_only = true,
+    cwd = temp_root,
+    on_done = function(err, data)
+      assert_eq(err, nil)
+      assert_eq(data.submissionId, 776655)
+      done = true
+    end,
+  })
+  wait_for(function() return done end)
+  wait_for(function() return desc_refreshes > before_desc end)
+
+  local pull_cmd = nil
+  for _, c in ipairs(calls) do
+    if has_arg(c.cmd, "pull-submission") then
+      pull_cmd = c.cmd
+      break
+    end
+  end
+  assert_true(pull_cmd ~= nil, "Expected pull-submission CLI call")
+  assert_true(has_arg(pull_cmd, "776655"), "Expected submissionId positional arg")
+  assert_eq(flag_val(pull_cmd, "--stage"), "6")
+  assert_true(has_arg(pull_cmd, "--solved-only"), "Expected --solved-only flag")
+
+  local found_pull_msg = false
+  for _, n in ipairs(notifications) do
+    if n.msg:find("Pulled submission #776655 (2 files); backup saved as abcdef1", 1, true)
+      and n.msg:find("[Stage 5 -> Stage 6]", 1, true)
+    then
+      found_pull_msg = true
+    end
+  end
+  assert_true(found_pull_msg, "Expected clear pull notification with file count and short backup hash")
+
+  -- Also verify `:Hyperskill pull` alias dispatch
+  clear_notifications()
+  hyperskill.dispatch({ "pull", "88123", "--stage", "4", "--solved-only", "--cwd", temp_root })
+  wait_for(function()
+    for _, n in ipairs(notifications) do
+      if n.msg:find("Pulled submission #776655", 1, true) then
+        return true
+      end
+    end
+    return false
+  end)
+  flush_scheduled()
+  local found_alias_pull = false
+  for _, c in ipairs(calls) do
+    if has_arg(c.cmd, "pull-submission") and has_arg(c.cmd, "88123") and flag_val(c.cmd, "--stage") == "4" then
+      found_alias_pull = true
+    end
+  end
+  assert_true(found_alias_pull, "Expected `:Hyperskill pull` alias to invoke pull-submission 88123 --stage 4")
+end)
+
+test("submission code viewer 'p' keymap prompts confirmation and pulls selected submission", function()
+  clear_notifications()
+  local runner, calls = make_mock_runner(function(cmd)
+    if has_arg(cmd, "submissions") then
+      return {
+        ok = true,
+        data = {
+          stepId = 10597,
+          submissions = {
+            {
+              id = 99012,
+              time = "2026-12-14T11:30:00Z",
+              status = "rejected",
+              score = "0",
+              feedback = "Wrong answer in test #2",
+              files = {
+                { name = "src/battleship/Main.java", text = "public class Main { /* wip */ }" },
+                { name = "src/battleship/Board.java", text = "public class Board {}" },
+              },
+            },
+          },
+        },
+      }
+    elseif has_arg(cmd, "pull-submission") then
+      return {
+        ok = true,
+        data = {
+          submissionId = 99012,
+          stageIndex = 6,
+          fromStageIndex = 6,
+          status = "rejected",
+          time = "2026-12-14T11:30:00Z",
+          filesWritten = { "src/battleship/Main.java", "src/battleship/Board.java" },
+          backupCommitHash = "1122334455667788",
+          newCommitHash = "8877665544332211",
+        },
+      }
+    end
+    return { ok = true, data = {} }
+  end)
+  cli.set_runner(runner)
+
+  local orig_select = vim.ui.select
+  vim.ui.select = function(items, _, on_choice)
+    on_choice(items[1]) -- Pick submission #99012
+  end
+
+  local pull_done = false
+  local list_done = false
+  actions.submissions({
+    cwd = temp_root,
+    on_done = function(err)
+      assert_eq(err, nil)
+      list_done = true
+    end,
+    on_pull_done = function(err, data)
+      assert_eq(err, nil)
+      assert_eq(data.submissionId, 99012)
+      pull_done = true
+    end,
+  })
+  wait_for(function() return list_done end)
+
+  local sub_buf = ui._buffers.submission
+  assert_true(sub_buf and vim.api.nvim_buf_is_valid(sub_buf))
+  local sub_text = table.concat(vim.api.nvim_buf_get_lines(sub_buf, 0, -1, false), "\n")
+  assert_contains(sub_text, "`p` pull / apply")
+
+  -- Find buffer-local `p` keymap in the Submission Code Viewer
+  local p_map = nil
+  for _, m in ipairs(vim.api.nvim_buf_get_keymap(sub_buf, "n")) do
+    if m.lhs == "p" then
+      p_map = m
+      break
+    end
+  end
+  assert_true(p_map ~= nil and type(p_map.callback) == "function", "Expected 'p' keymap in submission viewer")
+
+  -- 1. Cancel confirmation should NOT invoke pull-submission
+  vim.ui.select = function(items, _, on_choice)
+    on_choice(items[2]) -- "No — Cancel"
+  end
+  p_map.callback()
+  local pull_calls_after_cancel = 0
+  for _, c in ipairs(calls) do
+    if has_arg(c.cmd, "pull-submission") then
+      pull_calls_after_cancel = pull_calls_after_cancel + 1
+    end
+  end
+  assert_eq(pull_calls_after_cancel, 0, "Cancelling confirmation must not run pull-submission")
+
+  -- 2. Confirming should invoke pull-submission 99012
+  local saw_confirm_prompt = false
+  vim.ui.select = function(items, opts, on_choice)
+    saw_confirm_prompt = opts.prompt:find("Confirm pull submission", 1, true) ~= nil
+    assert_contains(items[1], "#99012")
+    on_choice(items[1]) -- "Yes — Pull and apply..."
+  end
+  p_map.callback()
+  wait_for(function() return pull_done end)
+  vim.ui.select = orig_select
+
+  assert_true(saw_confirm_prompt, "Expected confirmation prompt when pressing 'p'")
+  local found_pull = false
+  for _, c in ipairs(calls) do
+    if has_arg(c.cmd, "pull-submission") and has_arg(c.cmd, "99012") then
+      found_pull = true
+    end
+  end
+  assert_true(found_pull, "Expected pull-submission 99012 CLI invocation after confirmation")
+  assert_eq(ui.open_submission_viewer, ui.show_submission, "open_submission_viewer alias should point to show_submission")
+end)
+
+test("switch('latest') and latest() jump directly to latest active stage and handle already-latest", function()
+  clear_notifications()
+  local stage_num = 1
+  local runner, calls = make_mock_runner(function(cmd)
+    if has_arg(cmd, "switch") then
+      assert_true(has_arg(cmd, "latest"), "switch should receive 'latest' target")
+      local from = stage_num
+      stage_num = 6
+      return {
+        ok = true,
+        data = {
+          fromStage = from,
+          toStage = 6,
+          title = "Add multiplayer option",
+          filesUpdated = from == 6 and {} or { "test/Tests.java" },
+          filesPreserved = { "src/battleship/Main.java" },
+          conflicts = {},
+        },
+      }
+    elseif has_arg(cmd, "status") then
+      return {
+        ok = true,
+        data = {
+          projectDir = temp_root,
+          projectTitle = "Battleship with Java",
+          latestActiveStage = 6,
+          currentStage = { index = 6, total = 6, title = "Add multiplayer option", status = "Unchecked", completed = false },
+        },
+      }
+    end
+    return { ok = true, data = {} }
+  end)
+  cli.set_runner(runner)
+
+  -- 1. Jump from Stage 1 -> Stage 6 via actions.latest()
+  local done1 = false
+  actions.latest({
+    cwd = temp_root,
+    on_done = function(err, data)
+      assert_eq(err, nil)
+      assert_eq(data.fromStage, 1)
+      assert_eq(data.toStage, 6)
+      done1 = true
+    end,
+  })
+  wait_for(function() return done1 end)
+  assert_eq(ui._state.stage_index, 6)
+  assert_true(has_arg(calls[1].cmd, "switch") and has_arg(calls[1].cmd, "latest"))
+
+  local saw_jump = false
+  for _, n in ipairs(notifications) do
+    if n.msg:find("Switched Stage 1 -> Stage 6", 1, true) then
+      saw_jump = true
+    end
+  end
+  assert_true(saw_jump, "Expected Switched Stage 1 -> Stage 6 notification")
+
+  -- 2. Second call via actions.switch('latest') reports already on latest active stage
+  clear_notifications()
+  local done2 = false
+  actions.switch("latest", {
+    strategy = "merge",
+    cwd = temp_root,
+    on_done = function(err, data)
+      assert_eq(err, nil)
+      assert_eq(data.fromStage, 6)
+      assert_eq(data.toStage, 6)
+      done2 = true
+    end,
+  })
+  wait_for(function() return done2 end)
+
+  local saw_already = false
+  for _, n in ipairs(notifications) do
+    if n.msg:find("Already on latest active Stage 6", 1, true) then
+      saw_already = true
+    end
+  end
+  assert_true(saw_already, "Expected 'Already on latest active Stage 6' notification")
+
+  -- 3. Direct cli.latest wrapper & `:Hyperskill latest` / `:Hyperskill switch latest` dispatch
+  local done3 = false
+  cli.latest({ cwd = temp_root }, function(err, data)
+    assert_eq(err, nil)
+    assert_eq(data.toStage, 6)
+    done3 = true
+  end)
+  wait_for(function() return done3 end)
+
+  clear_notifications()
+  hyperskill.dispatch({ "switch", "latest", "--cwd", temp_root })
+  wait_for(function()
+    for _, n in ipairs(notifications) do
+      if n.msg:find("Already on latest active Stage 6", 1, true) then
+        return true
+      end
+    end
+    return false
+  end)
+  flush_scheduled()
+  flush_scheduled()
+end)
+
+test("sync supports pull_submissions and latest flags and notifies clearly", function()
+  clear_notifications()
+  ui.update_status_cache({
+    projectDir = temp_root,
+    projectTitle = "Battleship with Java",
+    currentStage = { index = 1, total = 6, title = "Create the field", status = "Solved", completed = true },
+  })
+
+  local runner, calls = make_mock_runner(function(cmd)
+    if has_arg(cmd, "sync") then
+      if has_arg(cmd, "--pull-submissions") and has_arg(cmd, "--latest") then
+        return {
+          ok = true,
+          data = {
+            updatedStages = 6,
+            latestActiveStage = 6,
+            switchedToStage = 6,
+            pulledSubmissionId = 554433,
+            filesWritten = { "src/battleship/Main.java", "src/battleship/Board.java" },
+            message = "Synced 6 stages",
+          },
+        }
+      end
+      return {
+        ok = true,
+        data = {
+          updatedStages = 6,
+          latestActiveStage = 6,
+          message = "Synced 6 stages",
+        },
+      }
+    end
+    return { ok = true, data = {} }
+  end)
+  cli.set_runner(runner)
+
+  -- 1. Plain sync when local stage (1) is behind latestActiveStage (6)
+  local done1 = false
+  actions.sync({
+    cwd = temp_root,
+    on_done = function(err, data)
+      assert_eq(err, nil)
+      assert_eq(data.latestActiveStage, 6)
+      done1 = true
+    end,
+  })
+  wait_for(function() return done1 end)
+
+  local saw_hint = false
+  for _, n in ipairs(notifications) do
+    if n.msg:find("Stage 6 is active on server", 1, true) then
+      saw_hint = true
+    end
+  end
+  assert_true(saw_hint, "Expected hint about Stage 6 being active on server")
+
+  -- 2. Sync with pull_submissions = true and latest = true
+  clear_notifications()
+  local done2 = false
+  actions.sync({
+    pull_submissions = true,
+    latest = true,
+    cwd = temp_root,
+    on_done = function(err, data)
+      assert_eq(err, nil)
+      assert_eq(data.switchedToStage, 6)
+      assert_eq(data.pulledSubmissionId, 554433)
+      done2 = true
+    end,
+  })
+  wait_for(function() return done2 end)
+
+  local sync_cmd = nil
+  for _, c in ipairs(calls) do
+    if has_arg(c.cmd, "sync") and has_arg(c.cmd, "--pull-submissions") then
+      sync_cmd = c.cmd
+      break
+    end
+  end
+  assert_true(sync_cmd ~= nil, "Expected sync --pull-submissions CLI call")
+  assert_true(has_arg(sync_cmd, "--latest"), "Expected --latest flag in sync CLI call")
+  assert_eq(ui._state.stage_index, 6)
+  assert_eq(ui._state.latest_active_stage, 6)
+
+  local saw_full_sync = false
+  for _, n in ipairs(notifications) do
+    if n.msg:find("switched to Stage 6", 1, true)
+      and n.msg:find("pulled submission #554433 (2 files)", 1, true)
+    then
+      saw_full_sync = true
+    end
+  end
+  assert_true(saw_full_sync, "Expected sync notification reporting switched stage and pulled submission")
+
+  -- 3. Verify `:Hyperskill sync --pull-submissions --latest` parsing & dispatch
+  local parsed_sync = hyperskill.parse_args({ "--pull-submissions", "--latest" })
+  assert_eq(parsed_sync.opts.pull_submissions, true)
+  assert_eq(parsed_sync.opts.latest, true)
+end)
+
+test("status displays latestActiveStage hint when local stage is behind server", function()
+  local runner = make_mock_runner(function()
+    return {
+      ok = true,
+      data = {
+        projectDir = temp_root,
+        projectTitle = "Battleship with Java",
+        projectId = 125,
+        language = "Java",
+        latestActiveStage = 6,
+        currentStage = {
+          index = 1,
+          total = 6,
+          title = "Create the field",
+          status = "Solved",
+          completed = true,
+        },
+        files = {},
+      },
+    }
+  end)
+  cli.set_runner(runner)
+
+  local done = false
+  actions.status({
+    cwd = temp_root,
+    on_done = function(err, data)
+      assert_eq(err, nil)
+      assert_eq(data.latestActiveStage, 6)
+      done = true
+    end,
+  })
+  wait_for(function() return done end)
+
+  local text = table.concat(vim.api.nvim_buf_get_lines(ui._buffers.status, 0, -1, false), "\n")
+  assert_contains(text, "Latest Active Stage")
+  assert_contains(text, "Stage 6")
+  assert_contains(text, ":Hyperskill latest")
 end)
 
 -- Cleanup temp directory and mocks

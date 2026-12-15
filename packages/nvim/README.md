@@ -13,6 +13,7 @@ Work on JetBrains Academy (Hyperskill) projects from Neovim while keeping on-dis
   2. **Union History Diff & Restore**: Lists `[DELETED]`, `[ADDED]`, `[MODIFIED]`, and `[UNCHANGED]` files across disk and snapshot, opens side-by-side `vimdiff` for deleted files, and restores a single file (`r`) or whole snapshot (`R`) with `:checktime` buffer reloading.
   3. **Paginated History**: Traverse `storage_v3` commits beyond IntelliJ's 20-commit limit using `"Load more commits..."` (`nextCursor`).
 - **Compilation Error Quickfix Integration**: Failed checks parse Java, Kotlin, Rust, Go, Python, JS/TS, and C/C++ compiler diagnostics directly into Neovim's quickfix list.
+- **Server Submission & Latest Stage Sync**: `open` lands on the latest active stage and restores your latest Hyperskill server submission files; `:Hyperskill pull-submission` (`<leader>hP`) and `:Hyperskill latest` (`<leader>hL`) let you pull remote submissions (with automatic `storage_v3` backups) or jump straight to the latest active stage.
 - **Android Termux Support**: Detects Termux, supports 2-step `--manual` browser OAuth (`termux-open-url` + `vim.ui.input` with PKCE state persisted on disk so background suspension does not abort login), and switches splits to floating windows on narrow screens.
 
 ---
@@ -61,9 +62,11 @@ return {
       { "<leader>hs", "<cmd>Hyperskill submit<cr>", desc = "Hyperskill: Submit solution" },
       { "<leader>hn", "<cmd>Hyperskill next<cr>", desc = "Hyperskill: Next stage" },
       { "<leader>hp", "<cmd>Hyperskill prev<cr>", desc = "Hyperskill: Previous stage" },
+      { "<leader>hL", "<cmd>Hyperskill latest<cr>", desc = "Hyperskill: Jump to latest active stage" },
       { "<leader>hg", "<cmd>Hyperskill stages<cr>", desc = "Hyperskill: Stages picker" },
       { "<leader>hh", "<cmd>Hyperskill history<cr>", desc = "Hyperskill: History / Diff / Restore" },
       { "<leader>hS", "<cmd>Hyperskill submissions<cr>", desc = "Hyperskill: Past submissions" },
+      { "<leader>hP", "<cmd>Hyperskill pull-submission<cr>", desc = "Hyperskill: Pull latest submission" },
       { "<leader>ho", "<cmd>Hyperskill open<cr>", desc = "Hyperskill: Open project" },
       { "<leader>hl", "<cmd>Hyperskill login<cr>", desc = "Hyperskill: Login" },
       { "<leader>hi", "<cmd>Hyperskill status<cr>", desc = "Hyperskill: Project status" },
@@ -118,13 +121,15 @@ return {
 | `<leader>hs` | `:Hyperskill submit` | Submit solution directly to Hyperskill |
 | `<leader>hn` | `:Hyperskill next` | Switch to next stage (preserves learner files + `:checktime`) |
 | `<leader>hp` | `:Hyperskill prev` | Switch to previous stage (preserves learner files + `:checktime`) |
+| `<leader>hL` | `:Hyperskill latest` / `:Hyperskill switch latest` | Jump directly to the latest active stage (reloads buffers & description) |
 | `<leader>hg` | `:Hyperskill stages` | Interactive stages picker (`[✓]` / `[✗]` / `[ ]`) |
 | `<leader>hh` | `:Hyperskill history` | Paginated `storage_v3` history -> Union Diff -> side-by-side `vimdiff` & restore |
-| `<leader>hS` | `:Hyperskill submissions` | Browse & inspect past Hyperskill submissions |
-| `<leader>ho` | `:Hyperskill open` | Open/scaffold a Hyperskill project (interactive wizard or `:Hyperskill open 125`) |
+| `<leader>hS` | `:Hyperskill submissions` | Browse & inspect past Hyperskill submissions (press `p` in viewer to pull/apply) |
+| `<leader>hP` | `:Hyperskill pull-submission` / `:Hyperskill pull` | Pull latest (or specific) remote submission to workspace with `storage_v3` backup |
+| `<leader>ho` | `:Hyperskill open` | Open/scaffold a project on its latest active stage & load server submissions (`--no-submissions` to skip) |
 | `<leader>hl` | `:Hyperskill login` | Authenticate (auto-offers Termux-safe 2-step manual browser OAuth on Android) |
-| `<leader>hi` | `:Hyperskill status` | Show current project, stage, tracked files & storage HEAD |
-| — | `:Hyperskill sync` | Sync project metadata/stages from Hyperskill |
+| `<leader>hi` | `:Hyperskill status` | Show current project, stage, latest active stage, tracked files & storage HEAD |
+| — | `:Hyperskill sync [--pull-submissions] [--latest]` | Sync project metadata/stages, optionally jumping to latest stage and pulling remote submission |
 | — | `:Hyperskill doctor` / `:checkhealth hyperskill` | Verify Neovim, CLI, Node.js, Termux tools, toolchains & auth |
 
 ### History Union Diff & Restore Controls (`<leader>hh`)

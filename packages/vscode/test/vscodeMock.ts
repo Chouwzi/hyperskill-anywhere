@@ -108,6 +108,19 @@ function makeUri(parts: {
   };
 }
 
+export interface MockWebviewPanelHandle {
+  title: string;
+  webview: {
+    html: string;
+    onDidReceiveMessage: (listener: (e: unknown) => unknown) => { dispose(): void };
+    postMessage: (msg: unknown) => Promise<boolean>;
+  };
+  reveal: () => void;
+  onDidDispose: (listener: (e: void) => unknown) => { dispose(): void };
+  dispose: () => void;
+  fireMessage: (msg: unknown) => void;
+}
+
 export interface MockVsCodeHarness {
   vscode: typeof vscode;
   registeredCommands: Map<string, (...args: unknown[]) => unknown>;
@@ -115,15 +128,20 @@ export interface MockVsCodeHarness {
   registeredTreeProviders: Map<string, unknown>;
   registeredContentProviders: Map<string, unknown>;
   uriHandlers: Array<{ handleUri(uri: MockUri): unknown }>;
+  webviewPanels: MockWebviewPanelHandle[];
   diagnosticsMap: Map<string, MockDiagnostic[]>;
   infoMessages: string[];
+  infoMessageCalls: Array<{ message: string; items: string[] }>;
   warningMessages: string[];
   errorMessages: string[];
   outputLines: string[];
   statusBarText: () => string;
   configValues: Record<string, unknown>;
   nextQuickPickIndex: number | null;
+  nextInfoResponse: string | undefined;
   nextWarningResponse: string | undefined;
+  nextInputBoxValue: string | undefined;
+  nextOpenDialogPaths: string[] | undefined;
   fireDidSave: (fsPath: string) => void;
   setWorkspaceFolders: (paths: string[]) => void;
 }
@@ -134,8 +152,10 @@ export function createMockVsCode(initialWorkspacePaths: string[] = []): MockVsCo
   const registeredTreeProviders = new Map<string, unknown>();
   const registeredContentProviders = new Map<string, unknown>();
   const uriHandlers: Array<{ handleUri(uri: MockUri): unknown }> = [];
+  const webviewPanels: MockWebviewPanelHandle[] = [];
   const diagnosticsMap = new Map<string, MockDiagnostic[]>();
   const infoMessages: string[] = [];
+  const infoMessageCalls: Array<{ message: string; items: string[] }> = [];
   const warningMessages: string[] = [];
   const errorMessages: string[] = [];
   const outputLines: string[] = [];
@@ -163,15 +183,20 @@ export function createMockVsCode(initialWorkspacePaths: string[] = []): MockVsCo
     registeredTreeProviders,
     registeredContentProviders,
     uriHandlers,
+    webviewPanels,
     diagnosticsMap,
     infoMessages,
+    infoMessageCalls,
     warningMessages,
     errorMessages,
     outputLines,
     statusBarText: () => currentStatusBarText,
     configValues,
     nextQuickPickIndex: 0,
+    nextInfoResponse: undefined,
     nextWarningResponse: undefined,
+    nextInputBoxValue: undefined,
+    nextOpenDialogPaths: undefined,
     fireDidSave: (fsPath: string) => {
       didSaveEmitter.fire({
         uri: makeUri({ scheme: 'file', path: fsPath.replace(/\\/g, '/'), fsPath: path.resolve(fsPath) }),
@@ -255,7 +280,7 @@ export function createMockVsCode(initialWorkspacePaths: string[] = []): MockVsCo
       createWebviewPanel(_viewType: string, title: string) {
         const msgEmitter = new MockEventEmitter<unknown>();
         const disposeEmitter = new MockEventEmitter<void>();
-        return {
+        const handle: MockWebviewPanelHandle = {
           title,
           webview: {
             html: '',
@@ -267,11 +292,18 @@ export function createMockVsCode(initialWorkspacePaths: string[] = []): MockVsCo
           dispose() {
             disposeEmitter.fire();
           },
+          fireMessage(msg: unknown) {
+            msgEmitter.fire(msg);
+          },
         };
+        webviewPanels.push(handle);
+        return handle;
       },
-      showInformationMessage(msg: string) {
+      showInformationMessage(msg: string, ...rawArgs: unknown[]) {
         infoMessages.push(msg);
-        return Promise.resolve(undefined);
+        const items = rawArgs.filter((x): x is string => typeof x === 'string');
+        infoMessageCalls.push({ message: msg, items });
+        return Promise.resolve(harness.nextInfoResponse);
       },
       showWarningMessage(msg: string) {
         warningMessages.push(msg);
@@ -288,10 +320,21 @@ export function createMockVsCode(initialWorkspacePaths: string[] = []): MockVsCo
         return Promise.resolve(items[Math.min(harness.nextQuickPickIndex, items.length - 1)]);
       },
       showInputBox() {
-        return Promise.resolve(undefined);
+        return Promise.resolve(harness.nextInputBoxValue);
       },
       showOpenDialog() {
-        return Promise.resolve(undefined);
+        if (!harness.nextOpenDialogPaths || harness.nextOpenDialogPaths.length === 0) {
+          return Promise.resolve(undefined);
+        }
+        return Promise.resolve(
+          harness.nextOpenDialogPaths.map((p) =>
+            makeUri({
+              scheme: 'file',
+              path: p.replace(/\\/g, '/'),
+              fsPath: path.resolve(p),
+            }),
+          ),
+        );
       },
       withProgress<T>(_opts: unknown, task: (progress: unknown, token: unknown) => Promise<T>) {
         return task(

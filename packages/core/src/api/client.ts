@@ -228,6 +228,11 @@ export class HyperskillApiClient {
     return profile;
   }
 
+  /** Alias for `getCurrentProfile()` returning the authenticated Hyperskill user. */
+  async getCurrentUser(): Promise<HyperskillUserInfo> {
+    return this.getCurrentProfile();
+  }
+
   // --- Endpoint #2: Project Metadata ---
   async getProject(projectId: number): Promise<HyperskillProject> {
     const data = await this.requestJson<{ projects: HyperskillProject[] }>(
@@ -352,20 +357,51 @@ export class HyperskillApiClient {
     stepIds: number | number[],
     limit?: number,
   ): Promise<StepikBasedSubmission[]> {
-    const stepCsv = Array.isArray(stepIds) ? stepIds.join(',') : String(stepIds);
-    if (limit !== undefined && limit <= DEFAULT_PAGE_SIZE) {
-      const data = await this.requestJson<{ submissions?: StepikBasedSubmission[] }>(
-        'GET',
-        '/api/submissions',
-        { query: { user: userId, step: stepCsv, page: 1, page_size: limit } },
-      );
-      return (data.submissions ?? []).slice(0, limit);
+    const stepList = Array.isArray(stepIds)
+      ? Array.from(new Set(stepIds.filter((id) => Number.isInteger(id) && id > 0)))
+      : [stepIds].filter((id) => Number.isInteger(id) && id > 0);
+    if (stepList.length === 0) return [];
+
+    if (stepList.length <= 50) {
+      const stepCsv = stepList.join(',');
+      if (limit !== undefined && limit <= DEFAULT_PAGE_SIZE) {
+        const data = await this.requestJson<{ submissions?: StepikBasedSubmission[] }>(
+          'GET',
+          '/api/submissions',
+          { query: { user: userId, step: stepCsv, page: 1, page_size: limit } },
+        );
+        return (data.submissions ?? []).slice(0, limit);
+      }
+      const all = await this.paginateAll<StepikBasedSubmission>('/api/submissions', 'submissions', {
+        user: userId,
+        step: stepCsv,
+      });
+      return limit !== undefined ? all.slice(0, limit) : all;
     }
-    const all = await this.paginateAll<StepikBasedSubmission>('/api/submissions', 'submissions', {
-      user: userId,
-      step: stepCsv,
-    });
-    return limit !== undefined ? all.slice(0, limit) : all;
+
+    const collected: StepikBasedSubmission[] = [];
+    for (let i = 0; i < stepList.length; i += 50) {
+      const batch = stepList.slice(i, i + 50);
+      const batchItems = await this.paginateAll<StepikBasedSubmission>(
+        '/api/submissions',
+        'submissions',
+        { user: userId, step: batch.join(',') },
+      );
+      collected.push(...batchItems);
+      if (limit !== undefined && collected.length >= limit) {
+        return collected.slice(0, limit);
+      }
+    }
+    return limit !== undefined ? collected.slice(0, limit) : collected;
+  }
+
+  /** Fetches submissions across multiple step IDs for a given user. */
+  async getSubmissionsForSteps(
+    userId: number,
+    stepIds: number[],
+    limit?: number,
+  ): Promise<StepikBasedSubmission[]> {
+    return this.getSubmissions(userId, stepIds, limit);
   }
 
   // --- Endpoint #16: Poll Single Submission ---

@@ -45,6 +45,7 @@
     "onCommand:hyperskill.nextStage",
     "onCommand:hyperskill.prevStage",
     "onCommand:hyperskill.switchStage",
+    "onCommand:hyperskill.jumpToLatestStage",
     "onCommand:hyperskill.refresh",
     "onCommand:hyperskill.sync",
     "onCommand:hyperskill.loadMoreHistory",
@@ -52,6 +53,7 @@
     "onCommand:hyperskill.restoreFile",
     "onCommand:hyperskill.restoreCommit",
     "onCommand:hyperskill.viewSubmission",
+    "onCommand:hyperskill.pullSubmission",
     "onUri"
   ],
   "contributes": {
@@ -143,6 +145,12 @@
         "icon": "$(git-branch)"
       },
       {
+        "command": "hyperskill.jumpToLatestStage",
+        "title": "Jump to Latest Active Stage",
+        "category": "Hyperskill",
+        "icon": "$(milestone)"
+      },
+      {
         "command": "hyperskill.refresh",
         "title": "Refresh",
         "category": "Hyperskill",
@@ -183,6 +191,12 @@
         "title": "View Submission",
         "category": "Hyperskill",
         "icon": "$(eye)"
+      },
+      {
+        "command": "hyperskill.pullSubmission",
+        "title": "Pull Submission from Server",
+        "category": "Hyperskill",
+        "icon": "$(cloud-download)"
       }
     ],
     "menus": {
@@ -213,9 +227,14 @@
           "group": "navigation@5"
         },
         {
+          "command": "hyperskill.jumpToLatestStage",
+          "when": "view == hyperskill.stages && hyperskill.hasProject",
+          "group": "navigation@6"
+        },
+        {
           "command": "hyperskill.refresh",
           "when": "view == hyperskill.stages",
-          "group": "navigation@6"
+          "group": "navigation@7"
         },
         {
           "command": "hyperskill.sync",
@@ -248,9 +267,14 @@
           "group": "navigation@2"
         },
         {
+          "command": "hyperskill.pullSubmission",
+          "when": "view == hyperskill.submissions && hyperskill.hasProject",
+          "group": "navigation@1"
+        },
+        {
           "command": "hyperskill.refresh",
           "when": "view == hyperskill.submissions",
-          "group": "navigation@1"
+          "group": "navigation@2"
         }
       ],
       "view/item/context": [
@@ -293,6 +317,16 @@
           "command": "hyperskill.viewSubmission",
           "when": "view == hyperskill.submissions && viewItem == submissionItem",
           "group": "inline@1"
+        },
+        {
+          "command": "hyperskill.pullSubmission",
+          "when": "view == hyperskill.submissions && viewItem == submissionItem",
+          "group": "inline@2"
+        },
+        {
+          "command": "hyperskill.pullSubmission",
+          "when": "view == hyperskill.submissions && viewItem == submissionItem",
+          "group": "1_actions@1"
         }
       ]
     },

@@ -8,11 +8,14 @@ import {
   checkAndSubmitStage,
   diffWorkspaceAgainstCommit,
   findProjectRoot,
+  getLatestActiveStageIndex,
   HyperskillApiClient,
   isNonPropagatableFile,
   loadProject,
+  NoRemoteSubmissionsError,
   normalizeRelPath,
   parseProjectIdOrUrl,
+  pullSubmissionFromRemote,
   readTaskWorkspaceFiles,
   restoreFromCommit,
   scaffoldProjectFromApi,
@@ -48,6 +51,7 @@ import type {
   ConflictSetting,
   DiffCommitFileCommandArg,
   ExtensionConfig,
+  PullSubmissionCommandArg,
   RestoreCommitCommandArg,
   RestoreFileCommandArg,
   SwitchStageCommandArg,
@@ -86,6 +90,7 @@ export class HyperskillController implements vscode.Disposable {
   private project: LoadedProject | null = null;
   private autoSaveTimer: NodeJS.Timeout | null = null;
   private busyMutatingFiles = false;
+  private commandsRegistered = false;
 
   constructor(
     private readonly vscodeApi: typeof vscode,
@@ -188,6 +193,7 @@ export class HyperskillController implements vscode.Disposable {
     registerCmd('hyperskill.nextStage', () => this.cmdStepStage(1));
     registerCmd('hyperskill.prevStage', () => this.cmdStepStage(-1));
     registerCmd('hyperskill.switchStage', (arg?: unknown) => this.cmdSwitchStage(arg));
+    registerCmd('hyperskill.jumpToLatestStage', () => this.cmdJumpToLatestStage());
     registerCmd('hyperskill.refresh', () => this.cmdRefresh());
     registerCmd('hyperskill.sync', () => this.cmdSync());
     registerCmd('hyperskill.loadMoreHistory', () => this.cmdLoadMoreHistory());
@@ -195,6 +201,8 @@ export class HyperskillController implements vscode.Disposable {
     registerCmd('hyperskill.restoreFile', (arg?: unknown) => this.cmdRestoreFile(arg));
     registerCmd('hyperskill.restoreCommit', (arg?: unknown) => this.cmdRestoreCommit(arg));
     registerCmd('hyperskill.viewSubmission', (arg?: unknown) => this.cmdViewSubmission(arg));
+    registerCmd('hyperskill.pullSubmission', (arg?: unknown) => this.cmdPullSubmission(arg));
+    this.commandsRegistered = true;
 
     // Register URI handler (vscode://chouwzi.hyperskill-anywhere/...)
     if (typeof this.vscodeApi.window.registerUriHandler === 'function') {
@@ -557,11 +565,15 @@ export class HyperskillController implements vscode.Disposable {
         },
       );
 
+      const submissionNote =
+        result.loadedSubmissionId !== null
+          ? ` Loaded server submission #${result.loadedSubmissionId} (${result.restoredFiles.length} file${result.restoredFiles.length === 1 ? '' : 's'}).`
+          : '';
       this.log(
-        `Scaffolded "${result.title}" (${result.language}, ${result.totalStages} stages) at ${result.projectDir}`,
+        `Scaffolded "${result.title}" (${result.language}, Stage ${result.currentStage}/${result.totalStages}) at ${result.projectDir}.${submissionNote}`,
       );
       const choice = await this.vscodeApi.window.showInformationMessage(
-        `Hyperskill project "${result.title}" is ready (Stage ${result.currentStage}/${result.totalStages}).`,
+        `Hyperskill project "${result.title}" is ready at Stage ${result.currentStage}/${result.totalStages}.${submissionNote}`,
         'Open Folder',
       );
       if (choice === 'Open Folder') {
@@ -609,8 +621,26 @@ export class HyperskillController implements vscode.Disposable {
         () => syncProjectWithRemote(this.api, project),
       );
       this.log(res.message);
-      await this.reloadCurrentProject();
-      void this.vscodeApi.window.showInformationMessage(`Hyperskill: ${res.message}`);
+      const reloaded = await this.reloadCurrentProject();
+      const activeStageIndex = reloaded?.currentStageIndex ?? project.currentStageIndex;
+
+      const actions: string[] = [];
+      const jumpLabel = `Jump to Stage ${res.latestActiveStage}`;
+      if (res.latestActiveStage !== activeStageIndex) {
+        actions.push(jumpLabel);
+      }
+      const pullLabel = 'Pull Latest Submission';
+      actions.push(pullLabel);
+
+      const action = await this.vscodeApi.window.showInformationMessage(
+        `Hyperskill: ${res.message}`,
+        ...actions,
+      );
+      if (action === jumpLabel) {
+        await this.cmdSwitchStage({ stageIndex: res.latestActiveStage });
+      } else if (action === pullLabel) {
+        await this.cmdPullSubmission();
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.log(`Sync failed: ${msg}`);
@@ -702,6 +732,25 @@ export class HyperskillController implements vscode.Disposable {
   }
 
   // ==================== Stage Navigation ====================
+
+  async cmdJumpToLatestStage(): Promise<void> {
+    const project = await this.ensureProjectLoaded();
+    if (!project) return;
+
+    const latestStageIndex = getLatestActiveStageIndex(
+      project.stages,
+      this.submissionsProvider.getCachedSubmissions(),
+    );
+    if (latestStageIndex === project.currentStageIndex) {
+      const stage = project.stages[latestStageIndex - 1];
+      void this.vscodeApi.window.showInformationMessage(
+        `Hyperskill: Already on the latest active stage (Stage ${latestStageIndex}/${project.stages.length}${stage ? ` — ${stage.title}` : ''}).`,
+      );
+      return;
+    }
+
+    await this.cmdSwitchStage({ stageIndex: latestStageIndex });
+  }
 
   async cmdStepStage(delta: 1 | -1): Promise<void> {
     const project = await this.ensureProjectLoaded();
@@ -1188,6 +1237,111 @@ export class HyperskillController implements vscode.Disposable {
     }
   }
 
+  async cmdPullSubmission(arg?: unknown): Promise<void> {
+    const project = await this.ensureProjectLoaded();
+    if (!project) return;
+
+    const creds = await this.auth.store.loadCredentials();
+    if (!creds) {
+      const action = await this.vscodeApi.window.showWarningMessage(
+        'Sign in to Hyperskill to pull remote submissions.',
+        'Login',
+      );
+      if (action === 'Login') {
+        await this.cmdLogin();
+      }
+      return;
+    }
+
+    let submissionId: number | undefined;
+    let stageIndex: number | undefined;
+    let solvedOnly: boolean | undefined;
+
+    if (typeof arg === 'number' && Number.isInteger(arg) && arg > 0) {
+      submissionId = arg;
+    } else if (arg && typeof arg === 'object') {
+      const obj = arg as Partial<PullSubmissionCommandArg> & Partial<SubmissionTreeNode>;
+      if (obj.kind === 'submission' && obj.submission) {
+        submissionId = obj.submission.id;
+      } else {
+        if (obj.submission && typeof obj.submission.id === 'number') {
+          submissionId = obj.submission.id;
+        } else if (typeof obj.submissionId === 'number' && obj.submissionId > 0) {
+          submissionId = obj.submissionId;
+        }
+        if (typeof obj.stageIndex === 'number' && obj.stageIndex > 0) {
+          stageIndex = obj.stageIndex;
+        }
+        if (typeof obj.solvedOnly === 'boolean') {
+          solvedOnly = obj.solvedOnly;
+        }
+      }
+    }
+
+    const promptMessage =
+      submissionId !== undefined
+        ? `Pull submission #${submissionId}? Current workspace files will be backed up in History first.`
+        : `Pull latest remote submission for Stage ${stageIndex ?? project.currentStageIndex}? Current workspace files will be backed up in History first.`;
+
+    const confirm = await this.vscodeApi.window.showWarningMessage(
+      promptMessage,
+      { modal: true },
+      'Pull Submission',
+    );
+    if (confirm !== 'Pull Submission') return;
+
+    await this.saveDirtyTaskDocuments();
+    this.busyMutatingFiles = true;
+    try {
+      const res = await this.vscodeApi.window.withProgress(
+        {
+          location: this.vscodeApi.ProgressLocation.Notification,
+          title:
+            submissionId !== undefined
+              ? `Pulling Hyperskill submission #${submissionId}…`
+              : 'Pulling latest Hyperskill submission…',
+          cancellable: false,
+        },
+        () =>
+          pullSubmissionFromRemote(this.api, project, {
+            submissionId,
+            stageIndex,
+            solvedOnly,
+          }),
+      );
+
+      this.diagnostics.clear();
+      const backupShort = res.backupCommitHash ? res.backupCommitHash.slice(0, 7) : 'none';
+      const fromNote =
+        res.fromStageIndex !== res.stageIndex ? ` (from Stage ${res.fromStageIndex})` : '';
+      const filesPreview =
+        res.filesWritten.length <= 3
+          ? res.filesWritten.join(', ')
+          : `${res.filesWritten.slice(0, 3).join(', ')} +${res.filesWritten.length - 3} more`;
+
+      this.log(
+        `Pulled submission #${res.submissionId}${fromNote} (${res.filesWritten.length} file(s): ${res.filesWritten.join(', ')}); backup commit ${backupShort}, new commit ${res.newCommitHash.slice(0, 7)}.`,
+      );
+
+      await this.reloadCurrentProject();
+
+      void this.vscodeApi.window.showInformationMessage(
+        `Hyperskill: Pulled submission #${res.submissionId}${fromNote} — wrote ${res.filesWritten.length} file${res.filesWritten.length === 1 ? '' : 's'}${filesPreview ? ` (${filesPreview})` : ''}; backup commit ${backupShort}.`,
+      );
+    } catch (err) {
+      if (err instanceof NoRemoteSubmissionsError) {
+        this.log(`Pull submission: ${err.message}`);
+        void this.vscodeApi.window.showInformationMessage(`Hyperskill: ${err.message}`);
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.log(`Pull submission failed: ${msg}`);
+        void this.vscodeApi.window.showErrorMessage(`Failed to pull submission: ${msg}`);
+      }
+    } finally {
+      this.busyMutatingFiles = false;
+    }
+  }
+
   // ==================== Task Panel Webview ====================
 
   private async buildTaskPanelData(): Promise<TaskPanelData | null> {
@@ -1222,9 +1376,12 @@ export class HyperskillController implements vscode.Disposable {
       }
     }
 
+    const latestActiveStage = getLatestActiveStageIndex(this.project.stages, submissions);
+
     return {
       project: this.project,
       stage,
+      latestActiveStage,
       taskHtml,
       topics,
       submissions,
@@ -1265,6 +1422,13 @@ export class HyperskillController implements vscode.Disposable {
       case 'nextStage':
         await this.cmdStepStage(1);
         break;
+      case 'jumpToLatestStage':
+        if (this.commandsRegistered) {
+          await this.vscodeApi.commands.executeCommand('hyperskill.jumpToLatestStage');
+        } else {
+          await this.cmdJumpToLatestStage();
+        }
+        break;
       case 'sync':
         await this.cmdSync();
         break;
@@ -1303,6 +1467,22 @@ export class HyperskillController implements vscode.Disposable {
           .find((s) => s.id === msg.submissionId);
         if (sub) {
           await this.cmdViewSubmission({ submission: sub });
+        }
+        break;
+      }
+      case 'pullSubmission': {
+        const submissionId =
+          typeof msg.submissionId === 'number' && msg.submissionId > 0
+            ? msg.submissionId
+            : undefined;
+        const sub = submissionId
+          ? this.submissionsProvider.getCachedSubmissions().find((s) => s.id === submissionId)
+          : undefined;
+        const pullArg = sub ? { submission: sub } : submissionId ? { submissionId } : undefined;
+        if (this.commandsRegistered) {
+          await this.vscodeApi.commands.executeCommand('hyperskill.pullSubmission', pullArg);
+        } else {
+          await this.cmdPullSubmission(pullArg);
         }
         break;
       }

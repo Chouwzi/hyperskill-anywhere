@@ -60,8 +60,8 @@ code --install-extension packages/vscode/hyperskill-anywhere-0.1.0.vsix
 ```
 
 Once installed:
-1. Open any existing Hyperskill project folder (containing `course-info.yaml`), **or** run **`Hyperskill: Login`** followed by **`Hyperskill: Open Project`** from the Command Palette.
-2. Click the **Hyperskill** icon in the Activity Bar to access **Stages**, **History (Fixed Union Diff)**, and **Submissions**, or click the status bar item (`Hyperskill: Stage N/M`) to open the themed **Task Panel**.
+1. Open any existing Hyperskill project folder (containing `course-info.yaml`), **or** run **`Hyperskill: Login`** followed by **`Hyperskill: Open Project`** from the Command Palette (automatically opens the latest active stage and restores the latest server submission files when signed in).
+2. Click the **Hyperskill** icon in the Activity Bar to access **Stages** (including **Jump to Latest Active Stage**), **History (Fixed Union Diff)**, and **Submissions** (including **Pull Submission from Server**), or click the status bar item (`Hyperskill: Stage N/M`) to open the themed **Task Panel**.
 
 ---
 
@@ -94,9 +94,11 @@ return {
       { "<leader>hs", "<cmd>Hyperskill submit<cr>", desc = "Hyperskill: Submit solution" },
       { "<leader>hn", "<cmd>Hyperskill next<cr>", desc = "Hyperskill: Next stage" },
       { "<leader>hp", "<cmd>Hyperskill prev<cr>", desc = "Hyperskill: Previous stage" },
+      { "<leader>hL", "<cmd>Hyperskill latest<cr>", desc = "Hyperskill: Jump to latest active stage" },
       { "<leader>hg", "<cmd>Hyperskill stages<cr>", desc = "Hyperskill: Stages picker" },
       { "<leader>hh", "<cmd>Hyperskill history<cr>", desc = "Hyperskill: History / Diff / Restore" },
       { "<leader>hS", "<cmd>Hyperskill submissions<cr>", desc = "Hyperskill: Past submissions" },
+      { "<leader>hP", "<cmd>Hyperskill pull-submission<cr>", desc = "Hyperskill: Pull latest submission" },
       { "<leader>ho", "<cmd>Hyperskill open<cr>", desc = "Hyperskill: Open project" },
       { "<leader>hl", "<cmd>Hyperskill login<cr>", desc = "Hyperskill: Login" },
       { "<leader>hi", "<cmd>Hyperskill status<cr>", desc = "Hyperskill: Project status" },
@@ -131,7 +133,7 @@ hyperskill login
 hyperskill login --manual
 hyperskill whoami
 
-# Open a Hyperskill project by ID or URL
+# Open a Hyperskill project by ID or URL (auto-opens latest active stage & restores server submissions; add --no-submissions to skip)
 hyperskill open 125 --dir ./my-projects
 
 # Daily workflow inside any project directory
@@ -142,7 +144,14 @@ hyperskill check                 # Run local tests + submit result
 hyperskill check --no-submit     # Local tests only
 hyperskill next                  # Switch to next stage (preserves learner files)
 hyperskill prev                  # Switch to previous stage (preserves learner files)
+hyperskill latest                # Jump to latest active stage (same as: hyperskill switch latest)
+hyperskill switch latest         # Jump to latest active stage
 hyperskill switch 3 --strategy keep|replace|merge
+
+# Pull remote submissions into workspace (backs up current files in storage_v3 first)
+hyperskill submissions
+hyperskill pull-submission [submissionId] [--stage <n>] [--solved-only]
+hyperskill pull                  # Alias for pull-submission
 
 # storage_v3 History, Union Diff & Restore
 hyperskill history --limit 50
@@ -151,8 +160,9 @@ hyperskill diff <commitHash>
 hyperskill restore <commitHash> --file src/Main.java
 hyperskill restore <commitHash> --all
 
-# Sync remote metadata & check local environment toolchains
+# Sync remote metadata (optionally jump to latest stage & pull latest submission) & check local toolchains
 hyperskill sync
+hyperskill sync --pull-submissions --latest
 hyperskill doctor
 ```
 
@@ -186,6 +196,7 @@ Every command supports `--json` (emitting a single `{ "ok": true, "data": ... }`
 **Hyperskill Anywhere** hỗ trợ làm các project của **Hyperskill (JetBrains Academy)** trên **VS Code**, **Neovim (LazyVim)** (bao gồm **Android Termux**) hoặc **Terminal CLI**, đọc và ghi cùng định dạng `course-info.yaml` (YAML v5) và lịch sử `storage_v3` của IntelliJ IDEA.
 
 - **Khắc phục 3 lỗi của plugin IntelliJ (`2026.23`)**: giữ lại các file do người học tạo khi chuyển stage; hiển thị Union Diff (bao gồm file đã xóa khỏi ổ đĩa) kèm lệnh khôi phục từng file hoặc cả snapshot; phân trang lịch sử `storage_v3` không bị giới hạn 20 commit.
+- **Đồng bộ stage & submission từ server**: Lệnh `open` tự động mở stage đang làm và tải submission mới nhất từ server khi đã đăng nhập; hỗ trợ nhảy thẳng tới stage mới nhất (`latest` / `switch latest`), kéo submission về workspace kèm sao lưu `storage_v3` (`pull-submission` / `pull`), và `sync --pull-submissions --latest` trên VS Code, Neovim và CLI.
 - **VS Code**: Build bằng `npm install && npm run build && npm run package -w hyperskill-anywhere`, sau đó cài file `.vsix` sinh ra.
 - **Android Termux + LazyVim**: Chạy `bash scripts/termux-install.sh --from-source . --write-lazyvim` và đăng nhập bằng `:Hyperskill login` (hỗ trợ chế độ dán URL/code `--manual` an toàn khi Android tạm dừng Termux).
 

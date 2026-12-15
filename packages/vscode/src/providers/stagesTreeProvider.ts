@@ -1,11 +1,16 @@
 import type * as vscode from 'vscode';
-import type { LoadedProject, LoadedStage } from '@hyperskill-anywhere/core';
+import {
+  getLatestActiveStageIndex,
+  type LoadedProject,
+  type LoadedStage,
+} from '@hyperskill-anywhere/core';
 import type { SwitchStageCommandArg } from '../types';
 
 export interface StageTreeNode {
   kind: 'stage';
   stage: LoadedStage;
   isCurrent: boolean;
+  isLatestActive: boolean;
 }
 
 export class StagesTreeProvider implements vscode.TreeDataProvider<StageTreeNode> {
@@ -32,15 +37,17 @@ export class StagesTreeProvider implements vscode.TreeDataProvider<StageTreeNode
     if (element) return [];
     const project = this.getProject();
     if (!project) return [];
+    const latestActiveStage = getLatestActiveStageIndex(project.stages);
     return project.stages.map((stage) => ({
       kind: 'stage',
       stage,
       isCurrent: stage.index === project.currentStageIndex,
+      isLatestActive: stage.index === latestActiveStage,
     }));
   }
 
   getTreeItem(element: StageTreeNode): vscode.TreeItem {
-    const { stage, isCurrent } = element;
+    const { stage, isCurrent, isLatestActive } = element;
     const item = new this.vscodeApi.TreeItem(
       `${stage.index}. ${stage.title}`,
       this.vscodeApi.TreeItemCollapsibleState.None,
@@ -48,7 +55,11 @@ export class StagesTreeProvider implements vscode.TreeDataProvider<StageTreeNode
 
     const status = stage.taskInfo.status;
     const statusText = status === 'Solved' ? 'Solved' : status === 'Failed' ? 'Failed' : 'Unchecked';
-    item.description = isCurrent ? `● Active • ${statusText}` : statusText;
+    item.description = isCurrent
+      ? `● Active • ${statusText}`
+      : isLatestActive
+        ? `Latest Active • ${statusText}`
+        : statusText;
     item.contextValue = 'stageItem';
 
     if (status === 'Solved') {
@@ -75,7 +86,7 @@ export class StagesTreeProvider implements vscode.TreeDataProvider<StageTreeNode
 
     const tooltipLines = [
       `**Stage ${stage.index}: ${stage.title}**`,
-      `- Status: \`${statusText}\`${isCurrent ? ' *(Active)*' : ''}`,
+      `- Status: \`${statusText}\`${isCurrent ? ' *(Active)*' : isLatestActive ? ' *(Latest Active)*' : ''}`,
       `- Storage Ref: \`${stage.storageRef}\``,
       `- Step ID: \`${stage.stepId || 'N/A'}\``,
       `- Tracked Files: ${stage.taskInfo.files.length}`,

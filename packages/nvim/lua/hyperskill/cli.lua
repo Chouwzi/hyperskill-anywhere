@@ -466,7 +466,7 @@ function M.whoami(cb)
 end
 
 ---@param project_id_or_url string
----@param opts? { dir?: string, stage?: integer|string }
+---@param opts? { dir?: string, stage?: integer|string, no_submissions?: boolean }
 ---@param cb fun(err: HyperskillCliError|nil, data: table|nil)
 function M.open(project_id_or_url, opts, cb)
   opts = opts or {}
@@ -478,6 +478,9 @@ function M.open(project_id_or_url, opts, cb)
   if opts.stage then
     table.insert(args, "--stage")
     table.insert(args, tostring(opts.stage))
+  end
+  if opts.no_submissions then
+    table.insert(args, "--no-submissions")
   end
   return M.run(args, {
     timeout_ms = 300000,
@@ -529,14 +532,17 @@ function M.stages(opts, cb)
   }, cb)
 end
 
----@param target integer|string Stage number, "next", or "prev"
+---@param target integer|string Stage number, "next", "prev", or "latest"
 ---@param opts? { strategy?: "keep"|"replace"|"merge", cwd?: string, silent?: boolean }
 ---@param cb fun(err: HyperskillCliError|nil, data: table|nil)
 function M.switch(target, opts, cb)
   opts = opts or {}
+  local norm = type(target) == "string" and target:lower() or target
   local args
-  if target == "next" or target == "prev" then
-    args = { target }
+  if norm == "next" or norm == "prev" then
+    args = { norm }
+  elseif norm == "latest" then
+    args = { "switch", "latest" }
   else
     args = { "switch", tostring(target) }
   end
@@ -548,8 +554,19 @@ function M.switch(target, opts, cb)
     cwd = opts.cwd,
     require_project = true,
     silent = opts.silent,
-    progress_msg = "Switching stage (" .. tostring(target) .. ")...",
+    progress_msg = norm == "latest" and "Switching to latest active stage..."
+      or ("Switching stage (" .. tostring(target) .. ")..."),
   }, cb)
+end
+
+---@param opts? { strategy?: "keep"|"replace"|"merge", cwd?: string, silent?: boolean }
+---@param cb fun(err: HyperskillCliError|nil, data: table|nil)
+function M.latest(opts, cb)
+  if type(opts) == "function" then
+    cb = opts
+    opts = {}
+  end
+  return M.switch("latest", opts, cb)
 end
 
 ---@param opts? { no_submit?: boolean, cwd?: string, silent?: boolean }
@@ -596,6 +613,35 @@ function M.submissions(opts, cb)
     require_project = true,
     silent = opts.silent,
     progress_msg = "Fetching Hyperskill submissions...",
+  }, cb)
+end
+
+---@param opts? { submission_id?: integer|string, submissionId?: integer|string, stage?: integer|string, solved_only?: boolean, cwd?: string, silent?: boolean }
+---@param cb fun(err: HyperskillCliError|nil, data: table|nil)
+function M.pull_submission(opts, cb)
+  if type(opts) == "function" then
+    cb = opts
+    opts = {}
+  end
+  opts = opts or {}
+  local args = { "pull-submission" }
+  local sub_id = opts.submission_id or opts.submissionId
+  if sub_id ~= nil and tostring(sub_id) ~= "" then
+    table.insert(args, tostring(sub_id))
+  end
+  if opts.stage ~= nil and tostring(opts.stage) ~= "" then
+    table.insert(args, "--stage")
+    table.insert(args, tostring(opts.stage))
+  end
+  if opts.solved_only then
+    table.insert(args, "--solved-only")
+  end
+  return M.run(args, {
+    cwd = opts.cwd,
+    require_project = true,
+    silent = opts.silent,
+    progress_msg = sub_id and ("Pulling Hyperskill submission #" .. tostring(sub_id) .. "...")
+      or "Pulling latest Hyperskill submission...",
   }, cb)
 end
 
@@ -668,15 +714,34 @@ function M.restore(commit_hash, opts, cb)
   }, cb)
 end
 
----@param opts? { cwd?: string, silent?: boolean }
+---@param opts? { pull_submissions?: boolean, latest?: boolean, cwd?: string, silent?: boolean }
 ---@param cb fun(err: HyperskillCliError|nil, data: table|nil)
 function M.sync(opts, cb)
+  if type(opts) == "function" then
+    cb = opts
+    opts = {}
+  end
   opts = opts or {}
-  return M.run({ "sync" }, {
+  local args = { "sync" }
+  if opts.pull_submissions then
+    table.insert(args, "--pull-submissions")
+  end
+  if opts.latest then
+    table.insert(args, "--latest")
+  end
+  local progress = "Syncing project with Hyperskill..."
+  if opts.pull_submissions and opts.latest then
+    progress = "Syncing project, jumping to latest stage, and pulling submission..."
+  elseif opts.pull_submissions then
+    progress = "Syncing project and pulling remote submission..."
+  elseif opts.latest then
+    progress = "Syncing project and jumping to latest active stage..."
+  end
+  return M.run(args, {
     cwd = opts.cwd,
     require_project = true,
     silent = opts.silent,
-    progress_msg = "Syncing project with Hyperskill...",
+    progress_msg = progress,
   }, cb)
 end
 

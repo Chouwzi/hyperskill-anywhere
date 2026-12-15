@@ -10,6 +10,7 @@ import {
   CredentialStore,
   createFileEntry,
   FileBasedStorageV3,
+  getCommitHistoryPage,
   HyperskillApiClient,
   loadProject,
   writeCourseInfoFile,
@@ -39,7 +40,59 @@ import {
   SubmissionsTreeProvider,
 } from '../src/providers/submissionsTreeProvider';
 import { renderTaskPanelHtml, sanitizeTaskHtml } from '../src/webview/taskPanel';
-import { createMockVsCode } from './vscodeMock';
+import { createMockVsCode, type MockVsCodeHarness } from './vscodeMock';
+
+async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+function loadExtensionWithMock(harness: MockVsCodeHarness): {
+  createHyperskillController: (
+    vscodeApi?: unknown,
+    deps?: { auth?: AuthManager; api?: HyperskillApiClient },
+  ) => {
+    register: (ctx: { subscriptions: Array<{ dispose(): void }> }) => void;
+    detectAndLoadProject: () => Promise<LoadedProject | null>;
+    getProject: () => LoadedProject | null;
+    dispose: () => void;
+  };
+  restore: () => void;
+} {
+  const extPath = require.resolve('../src/extension');
+  const modInternals = Module as unknown as {
+    _load: (request: string, parent: unknown, isMain: boolean) => unknown;
+  };
+  const origLoad = modInternals._load;
+  modInternals._load = function patchedLoad(request: string, parent: unknown, isMain: boolean) {
+    if (request === 'vscode') return harness.vscode;
+    return origLoad.call(this, request, parent, isMain);
+  };
+  delete require.cache[extPath];
+  const extMod = require(extPath) as {
+    createHyperskillController: (
+      vscodeApi?: unknown,
+      deps?: { auth?: AuthManager; api?: HyperskillApiClient },
+    ) => {
+      register: (ctx: { subscriptions: Array<{ dispose(): void }> }) => void;
+      detectAndLoadProject: () => Promise<LoadedProject | null>;
+      getProject: () => LoadedProject | null;
+      dispose: () => void;
+    };
+  };
+  return {
+    createHyperskillController: extMod.createHyperskillController,
+    restore: () => {
+      modInternals._load = origLoad;
+      delete require.cache[extPath];
+    },
+  };
+}
 
 async function createTempHyperskillProject(commitCount = 65): Promise<{
   rootDir: string;
@@ -538,6 +591,527 @@ describe('Webview HTML sanitizer and Task Panel renderer', () => {
       await env.cleanup();
     }
   });
+
+  it('renders Latest Stage button only when off latest active stage and renders Pull buttons in Submissions tab with strict CSP', async () => {
+    const env = await createTempHyperskillProject(2);
+    try {
+      const mockSubs: StepikBasedSubmission[] = [
+        {
+          id: 501,
+          attempt: 11,
+          step: 20001,
+          status: 'correct',
+          time: '2026-12-14T10:00:00Z',
+          feedback: { message: 'Great <script>alert(1)</script>' },
+          reply: {
+            solution: [{ name: 'src/app/Main.java', text: 'class Main {}', is_visible: true }],
+          },
+        },
+      ];
+
+      // Viewing Stage 1 while latestActiveStage is 3 -> Latest Stage button visible
+      const htmlOffLatest = renderTaskPanelHtml(
+        {
+          project: env.project,
+          stage: env.project.stages[0],
+          latestActiveStage: 3,
+          taskHtml: '<p>Stage 1 body</p>',
+          topics: [],
+          submissions: mockSubs,
+          isAuthenticated: true,
+          historyCommits: [],
+          historyHasMore: false,
+          selectedCommitDiff: null,
+        },
+        { activeTab: 'submissions', nonce: 'NONCE_SUBS' },
+      );
+
+      assert.ok(htmlOffLatest.includes("default-src 'none'"));
+      assert.ok(htmlOffLatest.includes("script-src 'nonce-NONCE_SUBS'"));
+      assert.ok(!htmlOffLatest.includes('<script>alert(1)</script>'));
+      assert.ok(!htmlOffLatest.includes('onclick='));
+      assert.ok(htmlOffLatest.includes('data-action="jumpToLatestStage"'));
+      assert.ok(htmlOffLatest.includes('Latest Stage (3)'));
+      assert.ok(htmlOffLatest.includes('data-action="pullLatestSubmission"'));
+      assert.ok(htmlOffLatest.includes('Pull Latest Submission'));
+      assert.ok(htmlOffLatest.includes('data-action="pullSubmission" data-submission-id="501"'));
+      assert.ok(htmlOffLatest.includes('Pull to Workspace'));
+
+      // Viewing Stage 2 when latestActiveStage is 2 -> Latest Stage button omitted
+      const htmlOnLatest = renderTaskPanelHtml(
+        {
+          project: env.project,
+          stage: env.project.stages[1],
+          latestActiveStage: 2,
+          taskHtml: '<p>Stage 2 body</p>',
+          topics: [],
+          submissions: [],
+          isAuthenticated: true,
+          historyCommits: [],
+          historyHasMore: false,
+          selectedCommitDiff: null,
+        },
+        { activeTab: 'submissions', nonce: 'NONCE_LATEST' },
+      );
+
+      assert.ok(!htmlOnLatest.includes('data-action="jumpToLatestStage"'));
+      assert.ok(htmlOnLatest.includes('data-action="pullLatestSubmission"'));
+    } finally {
+      await env.cleanup();
+    }
+  });
+});
+
+describe('Remote sync, jumpToLatestStage, pullSubmission, and openProject flows', () => {
+  it('jumpToLatestStage switches directly to latest active stage and notifies when already there', async () => {
+    const env = await createTempHyperskillProject(3);
+    const tmpCfg = await fs.mkdtemp(path.join(os.tmpdir(), 'hs-vscode-latest-auth-'));
+    const harness = createMockVsCode([env.rootDir]);
+    const loadedExt = loadExtensionWithMock(harness);
+
+    try {
+      // Mark Stage 2 Solved so Stage 3 is latest active, and move HEAD back to Stage 1
+      await writeCourseRemoteInfoFile(env.rootDir, {
+        ...env.project.courseRemoteInfo!,
+        stages: [
+          { id: 1001, step: 20001, is_completed: true },
+          { id: 1002, step: 20002, is_completed: true },
+          { id: 1003, step: 20003, is_completed: false },
+        ],
+      });
+      await writeTaskInfoFile(env.project.stages[1].dirPath, {
+        ...env.project.stages[1].taskInfo,
+        status: 'Solved',
+      });
+      await env.project.storage.setHead('stage_1001');
+
+      const store = new CredentialStore(tmpCfg);
+      const auth = new AuthManager({ store });
+      const api = new HyperskillApiClient({ auth });
+      const controller = loadedExt.createHyperskillController(harness.vscode, { auth, api });
+      const context = { subscriptions: [] as Array<{ dispose(): void }> };
+      controller.register(context);
+
+      const loaded = await controller.detectAndLoadProject();
+      assert.ok(loaded);
+      assert.equal(loaded.currentStageIndex, 1);
+
+      // StagesTreeProvider marks Stage 3 as Latest Active while Stage 1 is Active
+      const stagesProvider = new StagesTreeProvider(harness.vscode, () => controller.getProject());
+      const nodes = stagesProvider.getChildren();
+      assert.equal(nodes[0].isCurrent, true);
+      assert.equal(nodes[2].isLatestActive, true);
+      const stage3Item = stagesProvider.getTreeItem(nodes[2]);
+      assert.ok(String(stage3Item.description).includes('Latest Active'));
+      stagesProvider.dispose();
+
+      // Jump to latest active stage -> Stage 3
+      await harness.vscode.commands.executeCommand('hyperskill.jumpToLatestStage');
+      assert.equal(controller.getProject()?.currentStageIndex, 3);
+      assert.ok(harness.statusBarText().includes('Stage 3/3'));
+
+      // Invoking again while on Stage 3 notifies user
+      const prevInfoLen = harness.infoMessages.length;
+      await harness.vscode.commands.executeCommand('hyperskill.jumpToLatestStage');
+      assert.ok(harness.infoMessages.length > prevInfoLen);
+      assert.ok(harness.infoMessages[harness.infoMessages.length - 1].includes('Already on the latest active stage'));
+
+      controller.dispose();
+    } finally {
+      loadedExt.restore();
+      await env.cleanup();
+      await fs.rm(tmpCfg, { recursive: true, force: true });
+    }
+  });
+
+  it('pullSubmission confirms, backs up workspace in storage_v3, writes visible files, refreshes views/panel, and reports backup commit', async () => {
+    const env = await createTempHyperskillProject(3);
+    const tmpCfg = await fs.mkdtemp(path.join(os.tmpdir(), 'hs-vscode-pull-auth-'));
+    const harness = createMockVsCode([env.rootDir]);
+    const loadedExt = loadExtensionWithMock(harness);
+
+    try {
+      const store = new CredentialStore(tmpCfg);
+      await store.saveCredentials({
+        accessToken: 'fake-token',
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+        user: { id: 77, fullname: 'Test Learner' },
+      });
+
+      const sub501: StepikBasedSubmission = {
+        id: 501,
+        attempt: 12,
+        step: 20002,
+        status: 'correct',
+        time: '2026-12-14T11:30:00Z',
+        feedback: { message: 'Passed!' },
+        reply: {
+          solution: [
+            { name: 'src/app/Main.java', text: 'class Main { String src = "server-501"; }\n', is_visible: true },
+            { name: 'src/app/ServerHelper.java', text: 'class ServerHelper {}\n', is_visible: true },
+            { name: 'test/Tests.java', text: 'class MaliciousTestOverride {}\n', is_visible: false },
+          ],
+        },
+      };
+
+      const fetchImpl: typeof fetch = async (input) => {
+        const url = String(input);
+        if (url.includes('/api/submissions/501')) {
+          return new Response(JSON.stringify({ submissions: [sub501] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('/api/submissions')) {
+          return new Response(
+            JSON.stringify({ meta: { page: 1, has_next: false }, submissions: [sub501] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ profiles: [{ id: 77, fullname: 'Test Learner', is_guest: false }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      };
+
+      const auth = new AuthManager({ store, fetchImpl });
+      const api = new HyperskillApiClient({ auth, fetchImpl });
+      const controller = loadedExt.createHyperskillController(harness.vscode, { auth, api });
+      controller.register({ subscriptions: [] });
+      await controller.detectAndLoadProject();
+
+      // Open Task Panel to ensure pull refreshes webview as well
+      await harness.vscode.commands.executeCommand('hyperskill.openTaskPanel');
+      assert.equal(harness.webviewPanels.length, 1);
+      assert.ok(harness.webviewPanels[0].webview.html.includes('Pull Latest Submission'));
+      assert.ok(harness.webviewPanels[0].webview.html.includes('Pull to Workspace'));
+
+      // 1. User cancels confirmation -> nothing written
+      harness.nextWarningResponse = undefined;
+      await harness.vscode.commands.executeCommand('hyperskill.pullSubmission', {
+        kind: 'submission',
+        submission: sub501,
+        files: [],
+      });
+      assert.ok(
+        harness.warningMessages.some((m) =>
+          m.includes('Pull submission #501? Current workspace files will be backed up in History first.'),
+        ),
+      );
+      const unchangedMain = await fs.readFile(path.join(env.project.taskDirPath, 'src/app/Main.java'), 'utf8');
+      assert.ok(unchangedMain.includes('999'));
+
+      // 2. User confirms pull of #501 -> visible files written, test untouched, backup commit recorded
+      harness.nextWarningResponse = 'Pull Submission';
+      await harness.vscode.commands.executeCommand('hyperskill.pullSubmission', {
+        kind: 'submission',
+        submission: sub501,
+        files: [],
+      });
+
+      const updatedMain = await fs.readFile(path.join(env.project.taskDirPath, 'src/app/Main.java'), 'utf8');
+      const helperContent = await fs.readFile(path.join(env.project.taskDirPath, 'src/app/ServerHelper.java'), 'utf8');
+      const testContent = await fs.readFile(path.join(env.project.taskDirPath, 'test/Tests.java'), 'utf8');
+      assert.equal(updatedMain, 'class Main { String src = "server-501"; }\n');
+      assert.equal(helperContent, 'class ServerHelper {}\n');
+      assert.equal(testContent, 'class TestsStage2 {}\n');
+
+      const reloaded = controller.getProject()!;
+      const page = await getCommitHistoryPage(reloaded.storage, { refFilter: 'stage_1002', pageSize: 10 });
+      assert.ok(page.items.some((c) => c.message.includes('Load submission from server') && c.message.includes('#501')));
+      const backupCommit = page.items.find((c) => c.message.includes('Auto-save before pulling submission #501'));
+      assert.ok(backupCommit, 'Expected pre-pull backup commit in storage_v3 history');
+
+      const pullInfo = harness.infoMessages[harness.infoMessages.length - 1];
+      assert.ok(pullInfo.includes('#501'));
+      assert.ok(pullInfo.includes('2 files'));
+      assert.ok(pullInfo.includes(backupCommit.shortHash));
+
+      // 3. Task Panel webview message triggers pull latest submission cleanly
+      await fs.writeFile(path.join(env.project.taskDirPath, 'src/app/Main.java'), 'class Main { int local = 1; }\n', 'utf8');
+      const prevInfoCount = harness.infoMessages.length;
+      harness.webviewPanels[0].fireMessage({ type: 'pullSubmission' });
+      await waitFor(() => harness.infoMessages.length > prevInfoCount);
+      const latestMain = await fs.readFile(path.join(env.project.taskDirPath, 'src/app/Main.java'), 'utf8');
+      assert.equal(latestMain, 'class Main { String src = "server-501"; }\n');
+      assert.ok(harness.executedCommands.some((c) => c.command === 'hyperskill.pullSubmission'));
+
+      controller.dispose();
+    } finally {
+      loadedExt.restore();
+      await env.cleanup();
+      await fs.rm(tmpCfg, { recursive: true, force: true });
+    }
+  });
+
+  it('Task Panel webview Latest Stage button triggers hyperskill.jumpToLatestStage', async () => {
+    const env = await createTempHyperskillProject(2);
+    const tmpCfg = await fs.mkdtemp(path.join(os.tmpdir(), 'hs-vscode-webview-auth-'));
+    const harness = createMockVsCode([env.rootDir]);
+    const loadedExt = loadExtensionWithMock(harness);
+
+    try {
+      await env.project.storage.setHead('stage_1001');
+      const store = new CredentialStore(tmpCfg);
+      const auth = new AuthManager({ store });
+      const api = new HyperskillApiClient({ auth });
+      const controller = loadedExt.createHyperskillController(harness.vscode, { auth, api });
+      controller.register({ subscriptions: [] });
+      await controller.detectAndLoadProject();
+      assert.equal(controller.getProject()?.currentStageIndex, 1);
+
+      await harness.vscode.commands.executeCommand('hyperskill.openTaskPanel');
+      const panel = harness.webviewPanels[0];
+      assert.ok(panel.webview.html.includes('data-action="jumpToLatestStage"'));
+      assert.ok(panel.webview.html.includes('Latest Stage (2)'));
+
+      panel.fireMessage({ type: 'jumpToLatestStage' });
+      await waitFor(
+        () =>
+          controller.getProject()?.currentStageIndex === 2 &&
+          panel.title.includes('Stage 2/3'),
+      );
+
+      assert.ok(harness.executedCommands.some((c) => c.command === 'hyperskill.jumpToLatestStage'));
+      assert.ok(!panel.webview.html.includes('data-action="jumpToLatestStage"'));
+
+      controller.dispose();
+    } finally {
+      loadedExt.restore();
+      await env.cleanup();
+      await fs.rm(tmpCfg, { recursive: true, force: true });
+    }
+  });
+
+  it('openProject reports opened latest active stage and restored server submission files', async () => {
+    const parentDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hs-vscode-open-parent-'));
+    const tmpCfg = await fs.mkdtemp(path.join(os.tmpdir(), 'hs-vscode-open-auth-'));
+    const harness = createMockVsCode([]);
+    const loadedExt = loadExtensionWithMock(harness);
+
+    try {
+      const store = new CredentialStore(tmpCfg);
+      await store.saveCredentials({
+        accessToken: 'fake-token',
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+        user: { id: 88, fullname: 'Learner Open' },
+      });
+
+      const fetchImpl: typeof fetch = async (input) => {
+        const url = String(input);
+        if (url.includes('/api/projects/999/additional-files/')) {
+          return new Response(JSON.stringify({ additional_files: [], solutions_hidden: false }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('/api/projects/999')) {
+          return new Response(
+            JSON.stringify({
+              projects: [
+                {
+                  id: 999,
+                  title: 'Demo Sync Project',
+                  description: 'Demo description',
+                  language: 'python',
+                  environment: 'unittest',
+                  is_template_based: false,
+                  use_ide: true,
+                  ide_files: 'https://hyperskill.org/api/projects/999/additional-files/additional_files.json',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/stages')) {
+          return new Response(
+            JSON.stringify({
+              meta: { page: 1, has_next: false },
+              stages: [
+                { id: 3001, title: 'Stage 1', step: 40001, project: 999, is_completed: true },
+                { id: 3002, title: 'Stage 2', step: 40002, project: 999, is_completed: false },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/steps')) {
+          return new Response(
+            JSON.stringify({
+              steps: [
+                {
+                  id: 40001,
+                  title: 'Stage 1',
+                  block: {
+                    name: 'pycharm',
+                    text: '<p>Stage 1</p>',
+                    options: {
+                      files: [
+                        { name: 'app.py', text: 'print("template1")\n', is_visible: true },
+                        { name: 'tests.py', text: '# test1\n', is_visible: false },
+                      ],
+                    },
+                  },
+                },
+                {
+                  id: 40002,
+                  title: 'Stage 2',
+                  block: {
+                    name: 'pycharm',
+                    text: '<p>Stage 2</p>',
+                    options: {
+                      files: [
+                        { name: 'app.py', text: 'print("template2")\n', is_visible: true },
+                        { name: 'tests.py', text: '# test2\n', is_visible: false },
+                      ],
+                    },
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/profiles/current')) {
+          return new Response(
+            JSON.stringify({ profiles: [{ id: 88, fullname: 'Learner Open', is_guest: false }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/submissions')) {
+          return new Response(
+            JSON.stringify({
+              meta: { page: 1, has_next: false },
+              submissions: [
+                {
+                  id: 777,
+                  attempt: 1,
+                  step: 40002,
+                  status: 'wrong',
+                  time: '2026-12-14T12:00:00Z',
+                  reply: {
+                    solution: [{ name: 'app.py', text: 'print("restored-from-777")\n', is_visible: true }],
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ meta: { page: 1, has_next: false }, topics: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      };
+
+      const auth = new AuthManager({ store, fetchImpl });
+      const api = new HyperskillApiClient({ auth, fetchImpl });
+      const controller = loadedExt.createHyperskillController(harness.vscode, { auth, api });
+      controller.register({ subscriptions: [] });
+
+      harness.nextInputBoxValue = '999';
+      harness.nextOpenDialogPaths = [parentDir];
+      harness.nextInfoResponse = undefined;
+
+      await harness.vscode.commands.executeCommand('hyperskill.openProject');
+
+      const openMsg = harness.infoMessages.find((m) => m.includes('Demo Sync Project'));
+      assert.ok(openMsg, 'Expected openProject notification message');
+      assert.ok(openMsg.includes('Stage 2/2'), `Expected Stage 2/2 in: ${openMsg}`);
+      assert.ok(openMsg.includes('submission #777'), `Expected submission #777 in: ${openMsg}`);
+      assert.ok(openMsg.includes('1 file'), `Expected 1 file in: ${openMsg}`);
+
+      const restoredAppPy = await fs.readFile(
+        path.join(parentDir, 'Demo Sync Project', 'Demo Sync Project', 'task', 'app.py'),
+        'utf8',
+      );
+      assert.equal(restoredAppPy, 'print("restored-from-777")\n');
+
+      controller.dispose();
+    } finally {
+      loadedExt.restore();
+      await fs.rm(parentDir, { recursive: true, force: true });
+      await fs.rm(tmpCfg, { recursive: true, force: true });
+    }
+  });
+
+  it('sync offers Jump to Stage N and Pull Latest Submission buttons and switches when clicked', async () => {
+    const env = await createTempHyperskillProject(2);
+    const tmpCfg = await fs.mkdtemp(path.join(os.tmpdir(), 'hs-vscode-sync-auth-'));
+    const harness = createMockVsCode([env.rootDir]);
+    const loadedExt = loadExtensionWithMock(harness);
+
+    try {
+      const store = new CredentialStore(tmpCfg);
+      await store.saveCredentials({
+        accessToken: 'fake-token',
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+        user: { id: 77, fullname: 'Test Learner' },
+      });
+
+      const fetchImpl: typeof fetch = async (input) => {
+        const url = String(input);
+        if (url.includes('/api/stages')) {
+          return new Response(
+            JSON.stringify({
+              meta: { page: 1, has_next: false },
+              stages: [
+                { id: 1001, title: 'Stage One', step: 20001, project: 999, is_completed: true },
+                { id: 1002, title: 'Stage Two', step: 20002, project: 999, is_completed: true },
+                { id: 1003, title: 'Stage Three', step: 20003, project: 999, is_completed: false },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/steps')) {
+          return new Response(
+            JSON.stringify({
+              steps: [
+                { id: 20001, title: 'Stage One', block: { name: 'pycharm', text: '<p>S1</p>', options: { files: [] } } },
+                { id: 20002, title: 'Stage Two', block: { name: 'pycharm', text: '<p>S2</p>', options: { files: [] } } },
+                { id: 20003, title: 'Stage Three', block: { name: 'pycharm', text: '<p>S3</p>', options: { files: [] } } },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/submissions')) {
+          return new Response(
+            JSON.stringify({ meta: { page: 1, has_next: false }, submissions: [] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ profiles: [{ id: 77, fullname: 'Test Learner', is_guest: false }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      };
+
+      const auth = new AuthManager({ store, fetchImpl });
+      const api = new HyperskillApiClient({ auth, fetchImpl });
+      const controller = loadedExt.createHyperskillController(harness.vscode, { auth, api });
+      controller.register({ subscriptions: [] });
+      await controller.detectAndLoadProject();
+      assert.equal(controller.getProject()?.currentStageIndex, 2);
+
+      // User clicks "Jump to Stage 3" on sync notification
+      harness.nextInfoResponse = 'Jump to Stage 3';
+      await harness.vscode.commands.executeCommand('hyperskill.sync');
+
+      const syncCall = harness.infoMessageCalls.find((c) => c.items.includes('Jump to Stage 3'));
+      assert.ok(syncCall, 'Expected sync notification to offer Jump to Stage 3');
+      assert.ok(syncCall.items.includes('Pull Latest Submission'));
+      assert.equal(controller.getProject()?.currentStageIndex, 3);
+
+      controller.dispose();
+    } finally {
+      loadedExt.restore();
+      await env.cleanup();
+      await fs.rm(tmpCfg, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('Bundled dist/extension.js verification', () => {
@@ -577,7 +1151,7 @@ describe('Bundled dist/extension.js verification', () => {
       assert.equal(loaded.currentStageIndex, 2);
       assert.ok(harness.statusBarText().includes('Stage 2/3'));
 
-      // All 16 commands, 3 tree providers, 2 content providers, and URI handler registered
+      // All 18 commands, 3 tree providers, 2 content providers, and URI handler registered
       const expectedCommands = [
         'hyperskill.login',
         'hyperskill.logout',
@@ -588,6 +1162,7 @@ describe('Bundled dist/extension.js verification', () => {
         'hyperskill.nextStage',
         'hyperskill.prevStage',
         'hyperskill.switchStage',
+        'hyperskill.jumpToLatestStage',
         'hyperskill.refresh',
         'hyperskill.sync',
         'hyperskill.loadMoreHistory',
@@ -595,6 +1170,7 @@ describe('Bundled dist/extension.js verification', () => {
         'hyperskill.restoreFile',
         'hyperskill.restoreCommit',
         'hyperskill.viewSubmission',
+        'hyperskill.pullSubmission',
       ];
       for (const cmd of expectedCommands) {
         assert.ok(harness.registeredCommands.has(cmd), `Missing registered command: ${cmd}`);
@@ -602,6 +1178,38 @@ describe('Bundled dist/extension.js verification', () => {
       assert.equal(harness.registeredTreeProviders.size, 3);
       assert.equal(harness.registeredContentProviders.size, 2);
       assert.equal(harness.uriHandlers.length, 1);
+
+      // Verify package.json registers toolbar & inline menu contributions for new commands
+      const pkgPath = path.resolve(__dirname, '..', '..', 'package.json');
+      const pkg = JSON.parse(await fs.readFile(pkgPath, 'utf8')) as {
+        contributes: {
+          commands: Array<{ command: string }>;
+          menus: {
+            'view/title': Array<{ command: string; when: string; group: string }>;
+            'view/item/context': Array<{ command: string; when: string; group: string }>;
+          };
+        };
+      };
+      assert.ok(pkg.contributes.commands.some((c) => c.command === 'hyperskill.jumpToLatestStage'));
+      assert.ok(pkg.contributes.commands.some((c) => c.command === 'hyperskill.pullSubmission'));
+      assert.ok(
+        pkg.contributes.menus['view/title'].some(
+          (m) => m.command === 'hyperskill.jumpToLatestStage' && m.when.includes('hyperskill.stages'),
+        ),
+      );
+      assert.ok(
+        pkg.contributes.menus['view/title'].some(
+          (m) => m.command === 'hyperskill.pullSubmission' && m.when.includes('hyperskill.submissions'),
+        ),
+      );
+      assert.ok(
+        pkg.contributes.menus['view/item/context'].some(
+          (m) =>
+            m.command === 'hyperskill.pullSubmission' &&
+            m.when.includes('submissionItem') &&
+            m.group.startsWith('inline'),
+        ),
+      );
 
       // Trigger diffCommitFile on DELETED Board.java -> opens vscode.diff with snapshot vs empty URI
       await harness.vscode.commands.executeCommand('hyperskill.diffCommitFile', {
