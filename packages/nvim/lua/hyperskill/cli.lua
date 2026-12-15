@@ -569,12 +569,15 @@ function M.latest(opts, cb)
   return M.switch("latest", opts, cb)
 end
 
----@param opts? { no_submit?: boolean, cwd?: string, silent?: boolean }
+---@param opts? { submit?: boolean, no_submit?: boolean, cwd?: string, silent?: boolean }
 ---@param cb fun(err: HyperskillCliError|nil, data: table|nil)
 function M.check(opts, cb)
   opts = opts or {}
   local args = { "check" }
-  if opts.no_submit then
+  local want_submit = opts.submit == true and not opts.no_submit
+  if want_submit then
+    table.insert(args, "--submit")
+  elseif opts.no_submit then
     table.insert(args, "--no-submit")
   end
   return M.run(args, {
@@ -582,7 +585,7 @@ function M.check(opts, cb)
     require_project = true,
     silent = opts.silent,
     timeout_ms = config.get().check_timeout_ms or 300000,
-    progress_msg = opts.no_submit and "Running local tests (--no-submit)..." or "Checking & submitting stage...",
+    progress_msg = want_submit and "Checking & submitting stage..." or "Running local tests...",
   }, cb)
 end
 

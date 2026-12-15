@@ -31,6 +31,7 @@ import {
   runLocalTaskCheck,
   type CommandExecutor,
   type LocalCheckResult,
+  type LocalCheckStatus,
   type TestCaseResult,
 } from '../runners';
 import { isTestFilePath, normalizeRelPath, shouldEncodeBinaryByPath } from '../storage';
@@ -105,7 +106,7 @@ export function interpretSubmissionResult(submission: StepikBasedSubmission): {
  */
 export function getEduSubmissionRejectionReason(
   submission: StepikBasedSubmission,
-  localStatus: CheckStatus,
+  localStatus: LocalCheckStatus,
 ): string | null {
   if (
     submission.status === null ||
@@ -116,6 +117,13 @@ export function getEduSubmissionRejectionReason(
     return null;
   }
   const msg = extractSubmissionFeedbackMessage(submission);
+  if (submission.status === 'rejected') {
+    return msg || 'Submission rejected by Hyperskill';
+  }
+  if (submission.status === 'wrong' && localStatus === 'Failed') {
+    // Server accepted our failed local check submission (score: "0")
+    return null;
+  }
   if (msg) return msg;
   if (localStatus === 'Solved') {
     return `Submission rejected by Hyperskill (status: ${submission.status})`;
@@ -237,6 +245,8 @@ export interface CheckAndSubmitOptions {
   api?: HyperskillApiClient;
   stageIndex?: number;
   noSubmit?: boolean;
+  /** When true, only POST local EduTask/OutputTask/IdeTask results to Hyperskill if local checks passed. */
+  submitOnlyOnPass?: boolean;
   quizReply?: QuizReplyPayload;
   commandExecutor?: CommandExecutor;
   webSocketCtor?: WebSocketCtorLike;
@@ -245,13 +255,40 @@ export interface CheckAndSubmitOptions {
 
 export interface CheckAndSubmitResult {
   passed: boolean;
-  status: CheckStatus;
+  status: LocalCheckStatus;
   message: string;
   details?: string;
   testResults: TestCaseResult[];
   durationMs: number;
   submitted: boolean;
   submissionId: number | null;
+  submissionRejected?: boolean;
+  submissionRejectionReason?: string;
+  localPassed?: boolean;
+  localStatus?: LocalCheckStatus;
+}
+
+function buildRejectionDetails(
+  local: Pick<LocalCheckResult, 'message' | 'details'>,
+  submissionId: number,
+  rejectionReason: string,
+): string {
+  const localBlocks: string[] = [];
+  const trimmedMsg = (local.message ?? '').trim();
+  const trimmedDetails = (local.details ?? '').trim();
+  if (trimmedMsg && (!trimmedDetails || !trimmedDetails.includes(trimmedMsg))) {
+    localBlocks.push(trimmedMsg);
+  }
+  if (trimmedDetails) {
+    localBlocks.push(trimmedDetails);
+  }
+
+  const sections: string[] = [];
+  if (localBlocks.length > 0) {
+    sections.push(`Local check output:\n${localBlocks.join('\n')}`);
+  }
+  sections.push(`Hyperskill submission #${submissionId} rejected:\n${rejectionReason}`);
+  return sections.join('\n\n');
 }
 
 /**
@@ -276,14 +313,19 @@ export async function checkAndSubmitStage(
   const local = await runLocalTaskCheck(project, stageIdx, options.commandExecutor);
 
   let finalPassed = local.passed;
-  let finalStatus: CheckStatus = local.status;
+  let finalStatus: LocalCheckStatus = local.status;
   let finalMessage = local.message;
   let finalDetails = local.details;
   let submitted = false;
   let submissionId: number | null = null;
+  let submissionRejected = false;
+  let submissionRejectionReason: string | undefined;
 
   const persistStageState = async (): Promise<void> => {
-    stage.taskInfo.status = finalStatus;
+    // Keep task-info.yaml strictly compatible with IntelliJ CheckStatus ('Unchecked'|'Solved'|'Failed')
+    if (finalStatus !== 'Error') {
+      stage.taskInfo.status = finalStatus;
+    }
     stage.taskInfo.feedback = {
       message: finalMessage,
       time: formatHyperskillDate(),
@@ -325,8 +367,14 @@ export async function checkAndSubmitStage(
       finalPassed = interpreted.passed;
       finalStatus = interpreted.status;
       finalMessage = interpreted.message;
-      submitted = true;
       submissionId = finalSub.id;
+      if (finalSub.status === 'rejected') {
+        submitted = false;
+        submissionRejected = true;
+        submissionRejectionReason = interpreted.message;
+      } else {
+        submitted = true;
+      }
     } else if (taskType === 'code') {
       const profile = await options.api.getCurrentProfile();
       const visibleFile = stage.taskInfo.files.find((f) => f.visible);
@@ -353,24 +401,48 @@ export async function checkAndSubmitStage(
       finalPassed = interpreted.passed;
       finalStatus = interpreted.status;
       finalMessage = interpreted.message;
-      submitted = true;
       submissionId = finalSub.id;
+      if (finalSub.status === 'rejected') {
+        submitted = false;
+        submissionRejected = true;
+        submissionRejectionReason = interpreted.message;
+      } else {
+        submitted = true;
+      }
     } else if (!local.noLocalCheck) {
-      // Local EduTask / OutputTask / IdeTask -> post local result with score "1"|"0" + version 21
-      const attempt = await options.api.createAttempt(stage.stepId);
-      const solutionFiles = await collectSolutionFiles(project, stage);
-      const payload = buildEduTaskSubmissionPayload(attempt.id, solutionFiles, local);
-      const sub = await options.api.createSubmission(payload);
-      submitted = true;
-      submissionId = sub.id;
+      // NEVER submit when runner failed to execute (e.g., ENOENT/timeout -> status === 'Error')
+      // and respect submitOnlyOnPass when local tests did not pass.
+      const canSubmitLocalResult =
+        local.status !== 'Error' && (!options.submitOnlyOnPass || local.passed);
 
-      const rejection = getEduSubmissionRejectionReason(sub, local.status);
-      if (rejection) {
-        // Server rejected our local result: revert Solved -> Unchecked per Section 4.3 Step 5!
-        finalPassed = false;
-        finalStatus = 'Unchecked';
-        finalMessage = rejection;
-        finalDetails = rejection;
+      if (canSubmitLocalResult) {
+        // Local EduTask / OutputTask / IdeTask -> post local result with score "1"|"0" + version 21
+        const attempt = await options.api.createAttempt(stage.stepId);
+        const solutionFiles = await collectSolutionFiles(project, stage);
+        const payload = buildEduTaskSubmissionPayload(attempt.id, solutionFiles, local);
+        const sub = await options.api.createSubmission(payload);
+        submissionId = sub.id;
+
+        const rejection = getEduSubmissionRejectionReason(sub, local.status);
+        if (rejection) {
+          submitted = false;
+          submissionRejected = true;
+          submissionRejectionReason = rejection;
+          finalPassed = false;
+          if (local.status === 'Solved') {
+            // Server rejected our passing local result: revert Solved -> Unchecked per Section 4.3 Step 5
+            finalStatus = 'Unchecked';
+            finalMessage = `Local tests passed, but Hyperskill rejected submission #${sub.id}: ${rejection}`;
+          } else {
+            // Preserve local failure status while reporting the server rejection clearly
+            finalStatus = local.status;
+            const localSummary = local.message.split(/\r?\n/)[0]?.trim() || local.message;
+            finalMessage = `Local check failed (${localSummary}); Hyperskill also rejected submission #${sub.id}: ${rejection}`;
+          }
+          finalDetails = buildRejectionDetails(local, sub.id, rejection);
+        } else {
+          submitted = true;
+        }
       }
     } else if (options.quizReply) {
       const attempt = await options.api.createAttempt(stage.stepId);
@@ -383,8 +455,14 @@ export async function checkAndSubmitStage(
       finalPassed = interpreted.passed;
       finalStatus = interpreted.status;
       finalMessage = interpreted.message;
-      submitted = true;
       submissionId = finalSub.id;
+      if (finalSub.status === 'rejected') {
+        submitted = false;
+        submissionRejected = true;
+        submissionRejectionReason = interpreted.message;
+      } else {
+        submitted = true;
+      }
     }
   }
 
@@ -399,5 +477,9 @@ export async function checkAndSubmitStage(
     durationMs: Date.now() - start,
     submitted,
     submissionId,
+    submissionRejected,
+    ...(submissionRejectionReason !== undefined ? { submissionRejectionReason } : {}),
+    localPassed: local.passed,
+    localStatus: local.status,
   };
 }

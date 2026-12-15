@@ -513,13 +513,13 @@ end
 -- Check, Submit, Submissions
 -- ============================================================================
 
----@param opts? { no_submit?: boolean, cwd?: string, open_qf?: boolean, on_done?: fun(err, data) }
+---@param opts? { submit?: boolean, no_submit?: boolean, cwd?: string, open_qf?: boolean, on_done?: fun(err, data) }
 function M.check(opts)
   opts = opts or {}
   save_buffers_if_enabled()
 
   local project_root = opts.cwd or cli.find_project_root()
-  cli.check({ no_submit = opts.no_submit, cwd = project_root }, function(err, data)
+  cli.check({ submit = opts.submit, no_submit = opts.no_submit, cwd = project_root }, function(err, data)
     if err then
       notify_err("Check failed", err)
       if opts.on_done then
@@ -554,17 +554,34 @@ function M.submit(opts)
 
     local st = tostring(data.status or "submitted")
     local fb = type(data.feedback) == "table" and data.feedback.message or data.feedback
-    local level = (st:lower() == "correct" or st:lower() == "solved") and vim.log.levels.INFO or vim.log.levels.WARN
-    cli.notify(
-      string.format(
-        "Submission #%s: %s%s%s",
-        tostring(data.submissionId or "?"),
-        st,
-        data.score ~= nil and (" (score: " .. tostring(data.score) .. ")") or "",
-        fb and fb ~= "" and (" — " .. tostring(fb)) or ""
-      ),
-      level
-    )
+    if data.submissionRejected then
+      local reason = data.submissionRejectionReason or fb or "Submission rejected by Hyperskill"
+      cli.notify(
+        string.format(
+          "Hyperskill rejected submission #%s: %s",
+          tostring(data.submissionId or "?"),
+          tostring(reason)
+        ),
+        vim.log.levels.WARN
+      )
+    elseif st:lower() == "error" then
+      cli.notify(
+        string.format("Local check error (not submitted): %s", tostring(fb or "Runner error")),
+        vim.log.levels.ERROR
+      )
+    else
+      local level = (st:lower() == "correct" or st:lower() == "solved") and vim.log.levels.INFO or vim.log.levels.WARN
+      cli.notify(
+        string.format(
+          "Submission #%s: %s%s%s",
+          tostring(data.submissionId or "?"),
+          st,
+          data.score ~= nil and (" (score: " .. tostring(data.score) .. ")") or "",
+          fb and fb ~= "" and (" — " .. tostring(fb)) or ""
+        ),
+        level
+      )
+    end
     ui.refresh_status_cache({ force = true, cwd = opts.cwd })
 
     if opts.on_done then

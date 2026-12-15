@@ -28,6 +28,7 @@ import {
   scaffoldProjectFromApi,
   switchStage,
   syncProjectWithRemote,
+  type CommandExecutor,
   type ConflictStrategy,
   type LoadedProject,
 } from '@hyperskill-anywhere/core';
@@ -57,6 +58,7 @@ export interface CliIo {
   cwd: string;
   auth?: AuthManager;
   api?: HyperskillApiClient;
+  commandExecutor?: CommandExecutor;
 }
 
 export interface CliEnvelopeSuccess<T = unknown> {
@@ -103,7 +105,7 @@ Commands:
   latest [--strategy keep|replace|merge]
   next [--strategy keep|replace|merge]
   prev [--strategy keep|replace|merge]
-  check [--no-submit]
+  check [--submit] [--no-submit]
   submit
   submissions [--limit <n>]
   pull-submission [submissionId] [--stage <n>] [--solved-only]
@@ -648,28 +650,44 @@ export async function runCli(argv: string[], ioOverride?: Partial<CliIo>): Promi
 
       case 'check': {
         const project = await loadProject(parsed.cwd);
-        const noSubmit = getBoolFlag(parsed.flags, 'no-submit');
-        const hasCreds = (await auth.store.loadCredentials()) !== null;
-        if (!noSubmit && !hasCreds) {
-          io.stderr('Not logged in — running local check only (pass --no-submit to silence).\n');
+        const submitFlag = getBoolFlag(parsed.flags, 'submit');
+        const noSubmitFlag = getBoolFlag(parsed.flags, 'no-submit');
+        const wantSubmit = submitFlag && !noSubmitFlag;
+        const hasCreds = wantSubmit ? (await auth.store.loadCredentials()) !== null : false;
+        if (wantSubmit && !hasCreds) {
+          io.stderr('Not logged in — running local check only.\n');
         }
+        const shouldSubmit = wantSubmit && hasCreds;
         const res = await checkAndSubmitStage(project, {
-          api: !noSubmit && hasCreds ? api : undefined,
-          noSubmit: noSubmit || !hasCreds,
+          api: shouldSubmit ? api : undefined,
+          noSubmit: !shouldSubmit,
+          commandExecutor: io.commandExecutor,
         });
 
         return emitSuccess(res, () => {
           const header = res.passed
             ? s.green(`✓ PASSED (${res.durationMs}ms)`)
-            : s.red(`✗ FAILED (${res.durationMs}ms)`);
+            : res.status === 'Error'
+              ? s.red(`✗ ERROR (${res.durationMs}ms)`)
+              : res.submissionRejected && res.localPassed
+                ? s.yellow(`⚠ LOCAL PASSED / SUBMISSION REJECTED (${res.durationMs}ms)`)
+                : s.red(`✗ FAILED (${res.durationMs}ms)`);
           const lines = [header, res.message];
           if (res.details && res.details !== res.message) {
             lines.push('', s.dim(res.details));
           }
-          if (res.submitted) {
+          if (res.submitted && !res.submissionRejected) {
             lines.push(
               '',
               s.cyan(`Submitted to Hyperskill${res.submissionId ? ` (submission #${res.submissionId})` : ''}`),
+            );
+          } else if (res.submissionRejected) {
+            const reason = res.submissionRejectionReason || res.message;
+            lines.push(
+              '',
+              s.yellow(
+                `Hyperskill rejected submission${res.submissionId ? ` #${res.submissionId}` : ''}: ${reason}`,
+              ),
             );
           }
           return lines.join('\n');
@@ -678,22 +696,52 @@ export async function runCli(argv: string[], ioOverride?: Partial<CliIo>): Promi
 
       case 'submit': {
         const project = await loadProject(parsed.cwd);
-        await auth.getValidAccessToken(); // Ensure logged in before running
-        const res = await checkAndSubmitStage(project, { api, noSubmit: false });
+        if (!io.api) {
+          await auth.getValidAccessToken(); // Ensure logged in before running
+        }
+        const res = await checkAndSubmitStage(project, {
+          api,
+          noSubmit: false,
+          commandExecutor: io.commandExecutor,
+        });
         const data = {
           submissionId: res.submissionId,
           status: res.status,
           score: res.passed ? '1' : '0',
           feedback: res.message,
+          submitted: res.submitted,
+          ...(res.submissionRejected !== undefined ? { submissionRejected: res.submissionRejected } : {}),
+          ...(res.submissionRejectionReason !== undefined
+            ? { submissionRejectionReason: res.submissionRejectionReason }
+            : {}),
+          ...(res.localPassed !== undefined ? { localPassed: res.localPassed } : {}),
+          ...(res.localStatus !== undefined ? { localStatus: res.localStatus } : {}),
+          ...(res.details !== undefined ? { details: res.details } : {}),
         };
-        return emitSuccess(data, () =>
-          [
-            res.passed ? s.green('✓ Submission accepted') : s.red('✗ Submission recorded as failed'),
+        return emitSuccess(data, () => {
+          const headline = res.passed
+            ? s.green('✓ Submission accepted')
+            : res.status === 'Error'
+              ? s.red('✗ Local check error — not submitted')
+              : res.submissionRejected
+                ? s.yellow(
+                    `⚠ Hyperskill rejected submission${data.submissionId ? ` #${data.submissionId}` : ''}`,
+                  )
+                : s.red('✗ Submission recorded as failed');
+          const lines = [
+            headline,
             `  Submission ID: ${data.submissionId ?? 'N/A'}`,
             `  Status:        ${data.status}`,
             `  Feedback:      ${data.feedback}`,
-          ].join('\n'),
-        );
+          ];
+          if (res.submissionRejected && res.submissionRejectionReason) {
+            lines.push(`  Rejection:     ${res.submissionRejectionReason}`);
+          }
+          if (res.details && res.details !== res.message) {
+            lines.push('', s.dim(res.details));
+          }
+          return lines.join('\n');
+        });
       }
 
       case 'submissions': {

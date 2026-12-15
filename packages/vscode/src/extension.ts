@@ -21,6 +21,7 @@ import {
   scaffoldProjectFromApi,
   switchStage,
   syncProjectWithRemote,
+  type CommandExecutor,
   type ConflictStrategy,
   type LoadedProject,
   type SnapshotDiffItem,
@@ -66,6 +67,7 @@ const AUTOSAVE_DEBOUNCE_MS = 1000;
 export interface ControllerDependencies {
   auth?: AuthManager;
   api?: HyperskillApiClient;
+  commandExecutor?: CommandExecutor;
 }
 
 function isPathInsideDir(filePath: string, dirPath: string): boolean {
@@ -76,6 +78,7 @@ function isPathInsideDir(filePath: string, dirPath: string): boolean {
 export class HyperskillController implements vscode.Disposable {
   private readonly auth: AuthManager;
   private readonly api: HyperskillApiClient;
+  private readonly commandExecutor?: CommandExecutor;
   private readonly output: vscode.OutputChannel;
   private readonly diagnostics: vscode.DiagnosticCollection;
   private readonly statusBar: vscode.StatusBarItem;
@@ -98,6 +101,7 @@ export class HyperskillController implements vscode.Disposable {
   ) {
     this.auth = deps.auth ?? new AuthManager();
     this.api = deps.api ?? new HyperskillApiClient({ auth: this.auth });
+    this.commandExecutor = deps.commandExecutor;
     this.output = this.vscodeApi.window.createOutputChannel('Hyperskill');
     this.diagnostics = this.vscodeApi.languages.createDiagnosticCollection('hyperskill');
     this.statusBar = this.vscodeApi.window.createStatusBarItem(
@@ -148,7 +152,7 @@ export class HyperskillController implements vscode.Disposable {
     const historyPageSize = Math.min(Math.max(10, Number(rawPageSize) || 50), 200);
     return {
       autoSaveSnapshot: cfg.get<boolean>('autoSaveSnapshot', true),
-      autoSubmitOnPass: cfg.get<boolean>('autoSubmitOnPass', true),
+      autoSubmitOnPass: cfg.get<boolean>('autoSubmitOnPass', false),
       defaultConflictStrategy,
       historyPageSize,
     };
@@ -670,23 +674,29 @@ export class HyperskillController implements vscode.Disposable {
     }
 
     const shouldSubmit = forceSubmit || (config.autoSubmitOnPass && Boolean(creds));
+    const submitOnlyOnPass = !forceSubmit && config.autoSubmitOnPass;
     const stage = project.stages[project.currentStageIndex - 1];
     this.output.show(true);
-    this.log(
-      `${shouldSubmit ? 'Checking & submitting' : 'Running local check for'} Stage ${stage.index}/${project.stages.length}: ${stage.title}…`,
-    );
+    const checkHeader = forceSubmit
+      ? 'Checking & submitting'
+      : shouldSubmit
+        ? 'Checking (auto-submit on pass)'
+        : 'Running local check for';
+    this.log(`${checkHeader} Stage ${stage.index}/${project.stages.length}: ${stage.title}…`);
 
     try {
       const result = await this.vscodeApi.window.withProgress(
         {
           location: this.vscodeApi.ProgressLocation.Notification,
-          title: `Hyperskill: ${shouldSubmit ? 'Checking & submitting' : 'Checking'} Stage ${stage.index}…`,
+          title: `Hyperskill: ${forceSubmit ? 'Checking & submitting' : 'Checking'} Stage ${stage.index}…`,
           cancellable: false,
         },
         () =>
           checkAndSubmitStage(project, {
             api: shouldSubmit ? this.api : undefined,
             noSubmit: !shouldSubmit,
+            submitOnlyOnPass,
+            commandExecutor: this.commandExecutor,
           }),
       );
 
@@ -694,14 +704,30 @@ export class HyperskillController implements vscode.Disposable {
       if (result.details) {
         this.output.appendLine(result.details);
       }
-      if (result.submitted) {
+      if (result.submitted && !result.submissionRejected) {
         this.log(`Submitted to Hyperskill (submission #${result.submissionId ?? 'N/A'})`);
+      } else if (result.submissionRejected) {
+        const reason = result.submissionRejectionReason || result.message;
+        this.log(
+          `Hyperskill rejected submission #${result.submissionId ?? 'N/A'}: ${reason}`,
+        );
       }
 
       if (result.passed) {
         this.diagnostics.clear();
         void this.vscodeApi.window.showInformationMessage(
-          `Hyperskill Stage ${stage.index} PASSED: ${result.message}${result.submitted ? ' (Submitted)' : ''}`,
+          `Hyperskill Stage ${stage.index} PASSED: ${result.message}${result.submitted && !result.submissionRejected ? ' (Submitted)' : ''}`,
+        );
+      } else if (result.submissionRejected && result.localPassed) {
+        this.diagnostics.clear();
+        const reason = result.submissionRejectionReason || result.message;
+        void this.vscodeApi.window.showWarningMessage(
+          `Hyperskill Stage ${stage.index}: Local tests PASSED, but Hyperskill rejected submission #${result.submissionId ?? 'N/A'}: ${reason}`,
+        );
+      } else if (result.status === 'Error') {
+        const firstLine = result.message.split(/\r?\n/)[0]?.slice(0, 140) || 'Runner error';
+        void this.vscodeApi.window.showErrorMessage(
+          `Hyperskill Stage ${stage.index} ERROR: ${firstLine}`,
         );
       } else {
         const combinedOutput = [result.message, result.details ?? ''].filter(Boolean).join('\n');

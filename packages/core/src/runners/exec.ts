@@ -1,5 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as fsSync from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawn } from 'node:child_process';
 import { isTermuxEnvironment } from '../auth';
@@ -27,6 +28,14 @@ import type {
 export const DEFAULT_RUNNER_TIMEOUT_MS = 180_000;
 export const NO_OUTPUT_PLACEHOLDER = '<no output>';
 
+function quoteWinCmdArg(arg: string): string {
+  if (arg.length === 0) return '""';
+  if (/[\s"&|<>^()%]/.test(arg)) {
+    return `"${arg.replace(/"/g, '\\"')}"`;
+  }
+  return arg;
+}
+
 export const defaultCommandExecutor: CommandExecutor = async (
   command: string,
   args: string[],
@@ -38,13 +47,16 @@ export const defaultCommandExecutor: CommandExecutor = async (
   return new Promise<CommandExecResult>((resolve) => {
     const isWinBatch = process.platform === 'win32' && /\.(bat|cmd)$/i.test(command);
     const spawnCmd = isWinBatch ? 'cmd.exe' : command;
-    const spawnArgs = isWinBatch ? ['/d', '/s', '/c', command, ...args] : args;
+    const spawnArgs = isWinBatch
+      ? ['/d', '/s', '/c', `"${[quoteWinCmdArg(command), ...args.map(quoteWinCmdArg)].join(' ')}"`]
+      : args;
 
     const child = spawn(spawnCmd, spawnArgs, {
       cwd: options.cwd,
       env: { ...process.env, ...options.env },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      ...(isWinBatch ? { windowsVerbatimArguments: true } : {}),
     });
 
     const stdoutChunks: Buffer[] = [];
@@ -100,15 +112,211 @@ function buildJavaOptsEnv(): Record<string, string | undefined> {
   };
 }
 
-function resolveGradleExecutable(projectRoot: string): string {
-  if (process.platform === 'win32') {
-    const bat = path.join(projectRoot, 'gradlew.bat');
-    if (fsSync.existsSync(bat)) return bat;
-    return 'gradle';
+export interface ResolveGradleOptions {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+}
+
+function isExistingFile(filePath: string): boolean {
+  try {
+    return fsSync.existsSync(filePath) && fsSync.statSync(filePath).isFile();
+  } catch {
+    return false;
   }
-  const sh = path.join(projectRoot, 'gradlew');
-  if (fsSync.existsSync(sh)) return sh;
+}
+
+interface ParsedGradleCandidate {
+  executable: string;
+  major: number;
+  minor: number;
+  patch: number;
+  isStable: boolean;
+  dirName: string;
+}
+
+function parseGradleDistDirName(dirName: string): Omit<ParsedGradleCandidate, 'executable'> | null {
+  const match = /^gradle-(\d+)(?:\.(\d+))?(?:\.(\d+))?(.*)$/i.exec(dirName);
+  if (!match) return null;
+  const major = Number.parseInt(match[1], 10);
+  const minor = match[2] ? Number.parseInt(match[2], 10) : 0;
+  const patch = match[3] ? Number.parseInt(match[3], 10) : 0;
+  const suffix = (match[4] ?? '').trim();
+  return {
+    major,
+    minor,
+    patch,
+    isStable: suffix.length === 0,
+    dirName,
+  };
+}
+
+function findCachedGradleExecutable(
+  homeDir: string,
+  gradleUserHome: string | undefined,
+  isWin: boolean,
+): string | null {
+  const binNames = isWin ? ['gradle.bat', 'gradle.cmd'] : ['gradle'];
+  const distRoots = new Set<string>();
+  if (gradleUserHome && gradleUserHome.trim().length > 0) {
+    distRoots.add(path.join(gradleUserHome.trim(), 'wrapper', 'dists'));
+  }
+  if (homeDir && homeDir.trim().length > 0) {
+    distRoots.add(path.join(homeDir, '.gradle', 'wrapper', 'dists'));
+  }
+
+  const candidates: ParsedGradleCandidate[] = [];
+
+  for (const distsDir of distRoots) {
+    if (!fsSync.existsSync(distsDir)) continue;
+    let distEntries: fsSync.Dirent[];
+    try {
+      distEntries = fsSync.readdirSync(distsDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const distEntry of distEntries) {
+      if (!distEntry.isDirectory()) continue;
+      const distPath = path.join(distsDir, distEntry.name);
+      let hashEntries: fsSync.Dirent[];
+      try {
+        hashEntries = fsSync.readdirSync(distPath, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      for (const hashEntry of hashEntries) {
+        if (!hashEntry.isDirectory()) continue;
+        const hashPath = path.join(distPath, hashEntry.name);
+        let versionEntries: fsSync.Dirent[];
+        try {
+          versionEntries = fsSync.readdirSync(hashPath, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+
+        for (const verEntry of versionEntries) {
+          if (!verEntry.isDirectory()) continue;
+          const parsed = parseGradleDistDirName(verEntry.name);
+          if (!parsed) continue;
+          const binDir = path.join(hashPath, verEntry.name, 'bin');
+          for (const binName of binNames) {
+            const candidatePath = path.join(binDir, binName);
+            if (isExistingFile(candidatePath)) {
+              candidates.push({ ...parsed, executable: candidatePath });
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (candidates.length === 0) return null;
+
+  candidates.sort((a, b) => {
+    // Prefer stable releases (e.g. gradle-8.14 / gradle-9.8.1) over RCs/milestones/snapshots
+    if (a.isStable !== b.isStable) return a.isStable ? -1 : 1;
+    if (a.major !== b.major) return b.major - a.major;
+    if (a.minor !== b.minor) return b.minor - a.minor;
+    if (a.patch !== b.patch) return b.patch - a.patch;
+    return b.executable.localeCompare(a.executable);
+  });
+
+  return candidates[0].executable;
+}
+
+/**
+ * Resolves the Gradle executable using a 5-step discovery chain:
+ * 1. Project wrapper (`gradlew.bat` / `gradlew`)
+ * 2. `GRADLE_HOME/bin/gradle(.bat)`
+ * 3. `gradle(.bat|.cmd|.exe)` on `PATH`
+ * 4. Cached Gradle wrapper distribution in `~/.gradle/wrapper/dists` (newest stable version first)
+ * 5. Fallback `'gradle'`
+ */
+export function resolveGradleExecutable(
+  projectRoot: string,
+  options: ResolveGradleOptions = {},
+): string {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const homeDir = options.homeDir ?? os.homedir();
+  const isWin = platform === 'win32';
+  const pathDelimiter = platform === process.platform ? path.delimiter : isWin ? ';' : ':';
+
+  // 1. Project wrapper in projectRoot
+  const wrapper = path.join(projectRoot, isWin ? 'gradlew.bat' : 'gradlew');
+  if (isExistingFile(wrapper)) return wrapper;
+
+  // 2. GRADLE_HOME/bin/gradle(.bat)
+  const gradleHome = env.GRADLE_HOME?.trim();
+  if (gradleHome) {
+    const homeBins = isWin ? ['gradle.bat', 'gradle.cmd', 'gradle.exe'] : ['gradle'];
+    for (const bin of homeBins) {
+      const candidate = path.join(gradleHome, 'bin', bin);
+      if (isExistingFile(candidate)) return candidate;
+    }
+  }
+
+  // 3. Scan PATH directories
+  const rawPath = env.PATH ?? env.Path ?? '';
+  if (rawPath) {
+    const pathBins = isWin ? ['gradle.bat', 'gradle.cmd', 'gradle.exe'] : ['gradle'];
+    for (const rawDir of rawPath.split(pathDelimiter)) {
+      const dir = rawDir.trim().replace(/^"(.*)"$/, '$1');
+      if (!dir) continue;
+      for (const bin of pathBins) {
+        const candidate = path.join(dir, bin);
+        if (isExistingFile(candidate)) return candidate;
+      }
+    }
+  }
+
+  // 4. Fallback: cached Gradle wrapper distributions (~/.gradle/wrapper/dists)
+  const cached = findCachedGradleExecutable(homeDir, env.GRADLE_USER_HOME, isWin);
+  if (cached) return cached;
+
+  // 5. Final fallback
   return 'gradle';
+}
+
+function isCommandNotFoundError(res: CommandExecResult): boolean {
+  if (res.exitCode === 127) return true;
+  return res.exitCode !== 0 && /\bspawn\b.*\bENOENT\b/i.test(res.stderr);
+}
+
+function makeRunnerErrorResult(
+  toolName: string,
+  cmd: string,
+  res: CommandExecResult,
+  remediation: string,
+  durationMs: number = res.durationMs,
+): LocalCheckResult | null {
+  if (res.timedOut) {
+    return {
+      passed: false,
+      status: 'Error',
+      message: `${toolName} execution timed out`,
+      details: (res.stderr || res.stdout || `Timed out while running "${cmd}".`).trim(),
+      testResults: [],
+      durationMs,
+    };
+  }
+  if (isCommandNotFoundError(res)) {
+    return {
+      passed: false,
+      status: 'Error',
+      message: `${toolName} executable not found`,
+      details: [
+        `Failed to execute "${cmd}": ${(res.stderr || 'executable not found (ENOENT)').trim()}.`,
+        remediation,
+      ].join('\n'),
+      testResults: [],
+      durationMs,
+    };
+  }
+  return null;
 }
 
 /**
@@ -151,6 +359,15 @@ export async function runGradleEduTaskChecker(
     cwd: project.projectRoot,
     env,
   });
+
+  const runnerErr = makeRunnerErrorResult(
+    'Gradle',
+    gradleCmd,
+    testRun,
+    'Add a Gradle wrapper (gradlew / gradlew.bat) to the project root, set GRADLE_HOME, or install Gradle on your PATH.',
+    Date.now() - start,
+  );
+  if (runnerErr) return runnerErr;
 
   // Step 3: Check stderr for compilation failure
   if (detectGradleCompilationError(testRun.stderr) || detectGradleCompilationError(testRun.stdout)) {
@@ -250,6 +467,13 @@ export async function runPythonEduTaskChecker(
     const res = await exec(py, ['-m', 'unittest', 'discover', '-s', testDir, '-v'], {
       cwd: project.taskDirPath,
     });
+    const runnerErr = makeRunnerErrorResult(
+      'Python',
+      py,
+      res,
+      'Install Python 3 and ensure it is available on your PATH.',
+    );
+    if (runnerErr) return runnerErr;
     return parsePythonUnittestOutput(res.stdout, res.stderr, res.exitCode, res.durationMs);
   }
 
@@ -263,6 +487,13 @@ export async function runPythonEduTaskChecker(
   if (!testsFile) {
     // Fallback to unittest discovery if no tests.py exists
     const res = await exec(py, ['-m', 'unittest', 'discover', '-v'], { cwd: project.taskDirPath });
+    const runnerErr = makeRunnerErrorResult(
+      'Python',
+      py,
+      res,
+      'Install Python 3 and ensure it is available on your PATH.',
+    );
+    if (runnerErr) return runnerErr;
     return parsePythonUnittestOutput(res.stdout, res.stderr, res.exitCode, res.durationMs);
   }
 
@@ -274,6 +505,13 @@ export async function runPythonEduTaskChecker(
     : [testsFile];
 
   const res = await exec(py, args, { cwd: project.taskDirPath });
+  const runnerErr = makeRunnerErrorResult(
+    'Python',
+    py,
+    res,
+    'Install Python 3 and ensure it is available on your PATH.',
+  );
+  if (runnerErr) return runnerErr;
 
   if (res.stdout.includes('#educational_plugin')) {
     return parseEducationalPluginOutput(res.stdout, res.durationMs);
@@ -321,6 +559,13 @@ export async function runJsEduTaskChecker(
     : project.projectRoot;
   const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
   const res = await exec(npxCmd, ['jest', '--json', '--runInBand'], { cwd });
+  const runnerErr = makeRunnerErrorResult(
+    'Node.js / npx',
+    npxCmd,
+    res,
+    'Install Node.js and ensure npx is available on your PATH.',
+  );
+  if (runnerErr) return runnerErr;
   return parseJestJsonOutput(res.stdout, res.stderr, res.exitCode, res.durationMs);
 }
 
@@ -330,6 +575,13 @@ export async function runGoEduTaskChecker(
   exec: CommandExecutor = defaultCommandExecutor,
 ): Promise<LocalCheckResult> {
   const res = await exec('go', ['test', '-v', '-json', './...'], { cwd: project.taskDirPath });
+  const runnerErr = makeRunnerErrorResult(
+    'Go',
+    'go',
+    res,
+    'Install Go and ensure the go binary is on your PATH.',
+  );
+  if (runnerErr) return runnerErr;
   return parseGoTestJsonOutput(res.stdout, res.stderr, res.exitCode, res.durationMs);
 }
 
@@ -342,6 +594,13 @@ export async function runRustEduTaskChecker(
     ? project.taskDirPath
     : project.projectRoot;
   const res = await exec('cargo', ['test', '--color', 'never'], { cwd });
+  const runnerErr = makeRunnerErrorResult(
+    'Cargo',
+    'cargo',
+    res,
+    'Install Rust/Cargo and ensure cargo is on your PATH.',
+  );
+  if (runnerErr) return runnerErr;
   return parseCargoTestOutput(res.stdout, res.stderr, res.exitCode, res.durationMs);
 }
 
@@ -353,6 +612,14 @@ export async function runCppEduTaskChecker(
   const start = Date.now();
   const buildDir = path.join(project.projectRoot, 'cmake-build-hyperskill');
   const conf = await exec('cmake', ['-B', buildDir], { cwd: project.projectRoot });
+  const confErr = makeRunnerErrorResult(
+    'CMake',
+    'cmake',
+    conf,
+    'Install CMake and ensure cmake is on your PATH.',
+    Date.now() - start,
+  );
+  if (confErr) return confErr;
   if (conf.exitCode !== 0) {
     return {
       passed: false,
@@ -377,6 +644,14 @@ export async function runCppEduTaskChecker(
   const test = await exec('ctest', ['--test-dir', buildDir, '--output-on-failure'], {
     cwd: project.projectRoot,
   });
+  const testErr = makeRunnerErrorResult(
+    'CTest',
+    'ctest',
+    test,
+    'Install CMake/CTest and ensure ctest is on your PATH.',
+    Date.now() - start,
+  );
+  if (testErr) return testErr;
   return {
     passed: test.exitCode === 0,
     status: test.exitCode === 0 ? 'Solved' : 'Failed',
@@ -393,6 +668,13 @@ export async function runCSharpEduTaskChecker(
   exec: CommandExecutor = defaultCommandExecutor,
 ): Promise<LocalCheckResult> {
   const res = await exec('dotnet', ['test', '--nologo'], { cwd: project.taskDirPath });
+  const runnerErr = makeRunnerErrorResult(
+    '.NET SDK',
+    'dotnet',
+    res,
+    'Install the .NET SDK and ensure dotnet is on your PATH.',
+  );
+  if (runnerErr) return runnerErr;
   return {
     passed: res.exitCode === 0,
     status: res.exitCode === 0 ? 'Solved' : 'Failed',
@@ -411,6 +693,13 @@ export async function runPhpEduTaskChecker(
   const localBin = path.join(project.projectRoot, 'vendor', 'bin', 'phpunit');
   const cmd = fsSync.existsSync(localBin) ? localBin : 'phpunit';
   const res = await exec(cmd, [], { cwd: project.taskDirPath });
+  const runnerErr = makeRunnerErrorResult(
+    'PHPUnit',
+    cmd,
+    res,
+    'Install PHPUnit via Composer or ensure phpunit is on your PATH.',
+  );
+  if (runnerErr) return runnerErr;
   const hasError = res.exitCode !== 0 || res.stdout.includes('ERRORS!') || res.stdout.includes('FAILURES!');
   return {
     passed: !hasError,
@@ -483,6 +772,15 @@ export async function runOutputTaskChecker(
       stdin,
       env: runnerSpec.env,
     });
+
+    const runnerErr = makeRunnerErrorResult(
+      project.languageSpec.displayName,
+      runnerSpec.command,
+      run,
+      `Ensure "${runnerSpec.command}" is installed and available on your PATH.`,
+      Date.now() - start,
+    );
+    if (runnerErr) return runnerErr;
 
     if (run.exitCode !== 0) {
       const msg = (run.stderr.trim() || run.stdout.trim() || `Process exited with code ${run.exitCode}`);

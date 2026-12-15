@@ -17,6 +17,7 @@ import {
   writeLessonInfoFile,
   writeTaskInfoFile,
   writeTaskRemoteInfoFile,
+  type CommandExecutor,
   type FetchLike,
   type FileEntry,
   type StepikBasedSubmission,
@@ -757,6 +758,168 @@ describe('CLI --json contract tests', () => {
       assert.equal(d.pulledSubmissionId, 6002);
       assert.deepEqual(d.filesWritten, ['src/game/Board.java', 'src/game/Main.java', 'src/game/Player.java']);
       assert.ok(d.message.includes('Synced'));
+    }
+  });
+
+  it('check defaults to local-only, honors --submit and --no-submit, and reports server rejection & runner Error cleanly', async () => {
+    const { root } = await createSandboxCliProject();
+    const taskDir = path.join(root, 'Sandbox Battle', 'task');
+    const xmlDir = path.join(taskDir, 'build', 'test-results', 'test');
+    const cfgDir = await makeTempDir('hs-cli-check-cfg-');
+    const store = new CredentialStore(cfgDir);
+    await store.saveCredentials({
+      accessToken: 'cli-check-tok',
+      refreshToken: 'cli-check-ref',
+      expiresAt: Math.floor(Date.now() / 1000) + 7200,
+      user: { id: 777, fullname: 'CLI Learner', username: 'clilearner' },
+    });
+
+    let submissionPosts = 0;
+    const fetchImpl: FetchLike = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/attempts') {
+        return new Response(
+          JSON.stringify({ attempts: [{ id: 9101, step: 35305, user: 777, status: 'active' }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/api/submissions') {
+        submissionPosts++;
+        return new Response(
+          JSON.stringify({
+            submissions: [
+              {
+                id: 77001,
+                attempt: 9101,
+                status: 'rejected',
+                hint: "Can't post a submission for this stage. Upgrade your subscription.",
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+
+    const auth = new AuthManager({ store, fetchImpl });
+    const api = new HyperskillApiClient({ auth, fetchImpl });
+
+    const passExecutor: CommandExecutor = async () => {
+      await fs.mkdir(xmlDir, { recursive: true });
+      await fs.writeFile(
+        path.join(xmlDir, 'TEST-Tests.xml'),
+        '<?xml version="1.0"?><testsuite name="Tests" tests="1" failures="0"><testcase name="start" classname="Tests" time="0.1"/></testsuite>',
+        'utf8',
+      );
+      return { exitCode: 0, stdout: 'BUILD SUCCESSFUL', stderr: '', durationMs: 50 };
+    };
+    const enoentExecutor: CommandExecutor = async () => ({
+      exitCode: 127,
+      stdout: '',
+      stderr: 'spawn gradle ENOENT',
+      durationMs: 4,
+    });
+
+    // 1. Default `check` is local-only even when authenticated!
+    let out1 = '';
+    const checkDefault = await runCli(['check', '--cwd', root, '--json'], {
+      stdout: (s) => { out1 += s; },
+      stderr: () => {},
+      isTty: false,
+      auth,
+      api,
+      commandExecutor: passExecutor,
+    });
+    assert.equal(checkDefault.exitCode, 0);
+    assert.equal(submissionPosts, 0, 'Default `hyperskill check` must not submit remotely');
+    const parsed1 = JSON.parse(out1.trim()) as CliEnvelope<{ passed: boolean; submitted: boolean; localPassed: boolean }>;
+    assert.equal(parsed1.ok, true);
+    if (parsed1.ok) {
+      assert.equal(parsed1.data.passed, true);
+      assert.equal(parsed1.data.submitted, false);
+      assert.equal(parsed1.data.localPassed, true);
+    }
+
+    // 2. Backwards-compatible `--no-submit` remains accepted
+    let out2 = '';
+    const checkNoSubmit = await runCli(['check', '--no-submit', '--cwd', root, '--json'], {
+      stdout: (s) => { out2 += s; },
+      stderr: () => {},
+      isTty: false,
+      auth,
+      api,
+      commandExecutor: passExecutor,
+    });
+    assert.equal(checkNoSubmit.exitCode, 0);
+    assert.equal(submissionPosts, 0);
+
+    // 3. `check --submit` submits and cleanly surfaces rejection in human & JSON output
+    let humanOut = '';
+    const checkSubmitHuman = await runCli(['check', '--submit', '--cwd', root], {
+      stdout: (s) => { humanOut += s; },
+      stderr: () => {},
+      isTty: false,
+      auth,
+      api,
+      commandExecutor: passExecutor,
+    });
+    assert.equal(checkSubmitHuman.exitCode, 0);
+    assert.equal(submissionPosts, 1);
+    assert.ok(humanOut.includes('Hyperskill rejected submission #77001'));
+    assert.ok(humanOut.includes('Upgrade your subscription.'));
+    assert.ok(!humanOut.includes('Submitted to Hyperskill'));
+
+    // 4. `submit --json` surfaces submissionRejected, submissionRejectionReason, localPassed, and details
+    let submitJsonOut = '';
+    const submitRes = await runCli(['submit', '--cwd', root, '--json'], {
+      stdout: (s) => { submitJsonOut += s; },
+      stderr: () => {},
+      isTty: false,
+      auth,
+      api,
+      commandExecutor: passExecutor,
+    });
+    assert.equal(submitRes.exitCode, 0);
+    assert.equal(submissionPosts, 2);
+    const parsedSub = JSON.parse(submitJsonOut.trim()) as CliEnvelope<{
+      submissionId: number | null;
+      status: string;
+      submitted: boolean;
+      submissionRejected: boolean;
+      submissionRejectionReason: string;
+      localPassed: boolean;
+      details: string;
+    }>;
+    assert.equal(parsedSub.ok, true);
+    if (parsedSub.ok) {
+      assert.equal(parsedSub.data.submissionId, 77001);
+      assert.equal(parsedSub.data.status, 'Unchecked');
+      assert.equal(parsedSub.data.submitted, false);
+      assert.equal(parsedSub.data.submissionRejected, true);
+      assert.ok(parsedSub.data.submissionRejectionReason.includes('Upgrade your subscription.'));
+      assert.equal(parsedSub.data.localPassed, true);
+      assert.ok(parsedSub.data.details.includes('Congratulations!'));
+    }
+
+    // 5. `submit` on runner ENOENT Error does NOT POST /api/submissions
+    let errJsonOut = '';
+    const errSub = await runCli(['submit', '--cwd', root, '--json'], {
+      stdout: (s) => { errJsonOut += s; },
+      stderr: () => {},
+      isTty: false,
+      auth,
+      api,
+      commandExecutor: enoentExecutor,
+    });
+    assert.equal(errSub.exitCode, 0);
+    assert.equal(submissionPosts, 2, 'Runner Error must never trigger remote submission');
+    const parsedErr = JSON.parse(errJsonOut.trim()) as CliEnvelope<{ status: string; submitted: boolean; submissionId: number | null }>;
+    assert.equal(parsedErr.ok, true);
+    if (parsedErr.ok) {
+      assert.equal(parsedErr.data.status, 'Error');
+      assert.equal(parsedErr.data.submitted, false);
+      assert.equal(parsedErr.data.submissionId, null);
     }
   });
 });

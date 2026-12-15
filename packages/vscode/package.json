@@ -340,8 +340,8 @@
         },
         "hyperskill.autoSubmitOnPass": {
           "type": "boolean",
-          "default": true,
-          "description": "Automatically submit local stage check results to Hyperskill when signed in. Disable to run local checks only until you explicitly run Hyperskill: Submit Solution."
+          "default": false,
+          "description": "Automatically submit to Hyperskill when local stage checks pass and you are signed in. Disabled by default so Check runs local tests only (use Submit Solution to explicitly submit)."
         },
         "hyperskill.defaultConflictStrategy": {
           "type": "string",

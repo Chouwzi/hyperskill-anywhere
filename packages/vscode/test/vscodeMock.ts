@@ -161,7 +161,7 @@ export function createMockVsCode(initialWorkspacePaths: string[] = []): MockVsCo
   const outputLines: string[] = [];
   const configValues: Record<string, unknown> = {
     autoSaveSnapshot: true,
-    autoSubmitOnPass: true,
+    autoSubmitOnPass: false,
     defaultConflictStrategy: 'prompt',
     historyPageSize: 25,
   };

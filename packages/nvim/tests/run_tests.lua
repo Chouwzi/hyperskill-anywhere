@@ -1575,6 +1575,112 @@ test("status displays latestActiveStage hint when local stage is behind server",
   assert_contains(text, ":Hyperskill latest")
 end)
 
+test("check runs local-only by default and renders submissionRejectionReason cleanly on check/submit", function()
+  local runner_check, check_calls = make_mock_runner(function(cmd)
+    if has_arg(cmd, "check") then
+      return {
+        ok = true,
+        data = {
+          passed = false,
+          status = "Unchecked",
+          message = "Local tests passed, but Hyperskill rejected submission #77001: Can't post a submission for this stage. Upgrade your subscription.",
+          details = "Local check output:\nCongratulations!\n\nHyperskill submission #77001 rejected:\nCan't post a submission for this stage. Upgrade your subscription.",
+          testResults = { { name = "Tests.start", passed = true } },
+          durationMs = 1500,
+          submitted = false,
+          submissionId = 77001,
+          submissionRejected = true,
+          submissionRejectionReason = "Can't post a submission for this stage. Upgrade your subscription.",
+          localPassed = true,
+          localStatus = "Solved",
+        },
+      }
+    end
+    return { ok = true, data = {} }
+  end)
+  cli.set_runner(runner_check)
+
+  -- Default check omits --submit (local-only)
+  local done1 = false
+  actions.check({
+    cwd = temp_root,
+    on_done = function(err)
+      assert_eq(err, nil)
+      done1 = true
+    end,
+  })
+  wait_for(function() return done1 end)
+  assert_eq(has_arg(check_calls[1].cmd, "--submit"), false, "Default check should not pass --submit")
+
+  local rej_text = table.concat(vim.api.nvim_buf_get_lines(ui._buffers.check, 0, -1, false), "\n")
+  assert_contains(rej_text, "LOCAL CHECK PASSED (SUBMISSION REJECTED)")
+  assert_contains(rej_text, "Submission rejected (#77001)")
+  assert_contains(rej_text, "Rejection: Can't post a submission for this stage. Upgrade your subscription.")
+
+  -- check with submit=true passes --submit
+  local done2 = false
+  actions.check({
+    cwd = temp_root,
+    submit = true,
+    on_done = function(err)
+      assert_eq(err, nil)
+      done2 = true
+    end,
+  })
+  wait_for(function() return done2 end)
+  local saw_submit_flag = false
+  for _, c in ipairs(check_calls) do
+    if has_arg(c.cmd, "check") and has_arg(c.cmd, "--submit") then
+      saw_submit_flag = true
+    end
+  end
+  assert_true(saw_submit_flag, "check({ submit = true }) should pass --submit")
+
+  -- submit action notifies cleanly with submissionRejectionReason
+  local notifications = {}
+  cli.set_notifier(function(msg, level)
+    table.insert(notifications, { msg = msg, level = level })
+  end)
+  local runner_sub = make_mock_runner(function(cmd)
+    if has_arg(cmd, "submit") then
+      return {
+        ok = true,
+        data = {
+          submissionId = 77001,
+          status = "Unchecked",
+          score = "0",
+          feedback = "Local tests passed, but Hyperskill rejected submission #77001",
+          submitted = false,
+          submissionRejected = true,
+          submissionRejectionReason = "Can't post a submission for this stage. Upgrade your subscription.",
+        },
+      }
+    end
+    return { ok = true, data = {} }
+  end)
+  cli.set_runner(runner_sub)
+
+  local done3 = false
+  actions.submit({
+    cwd = temp_root,
+    on_done = function(err)
+      assert_eq(err, nil)
+      done3 = true
+    end,
+  })
+  wait_for(function() return done3 end)
+
+  local saw_rejection_notify = false
+  for _, n in ipairs(notifications) do
+    if n.msg:find("Hyperskill rejected submission #77001", 1, true)
+      and n.msg:find("Upgrade your subscription.", 1, true)
+    then
+      saw_rejection_notify = true
+    end
+  end
+  assert_true(saw_rejection_notify, "Expected submit notification to report Hyperskill rejection reason")
+end)
+
 -- Cleanup temp directory and mocks
 cli.reset_runner()
 cli.reset_notifier()

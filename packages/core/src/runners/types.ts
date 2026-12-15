@@ -1,5 +1,7 @@
 import type { CheckStatus } from '../course/types';
 
+export type LocalCheckStatus = CheckStatus | 'Error';
+
 export interface TestCaseResult {
   name: string;
   passed: boolean;
@@ -11,7 +13,7 @@ export interface TestCaseResult {
 
 export interface LocalCheckResult {
   passed: boolean;
-  status: CheckStatus;
+  status: LocalCheckStatus;
   message: string;
   details?: string;
   expected?: string;

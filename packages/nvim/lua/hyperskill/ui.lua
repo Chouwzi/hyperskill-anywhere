@@ -644,22 +644,36 @@ function M.show_check_result(result, project_root, opts)
   local lines = {}
   local highlights = {}
 
-  local banner = passed and "✓ CHECK PASSED" or "✗ CHECK FAILED"
+  local is_error = tostring(result.status or ""):lower() == "error"
+  local is_rejected_pass = result.submissionRejected == true and result.localPassed == true
+  local banner = passed and "✓ CHECK PASSED"
+    or (is_rejected_pass and "⚠ LOCAL CHECK PASSED (SUBMISSION REJECTED)" or (is_error and "✗ CHECK ERROR" or "✗ CHECK FAILED"))
+  local banner_hl = passed and "HyperskillPass" or (is_rejected_pass and "HyperskillWarn" or "HyperskillFail")
   table.insert(lines, banner .. "  (" .. tostring(result.status or (passed and "Solved" or "Failed")) .. ")")
-  table.insert(highlights, { line = 0, group = passed and "HyperskillPass" or "HyperskillFail" })
+  table.insert(highlights, { line = 0, group = banner_hl })
 
   local meta = {}
   if type(result.durationMs) == "number" then
     table.insert(meta, string.format("Duration: %.2fs", result.durationMs / 1000))
   end
-  if result.submitted then
+  if result.submitted and not result.submissionRejected then
     table.insert(meta, "Submitted" .. (result.submissionId and (" (#" .. tostring(result.submissionId) .. ")") or ""))
+  elseif result.submissionRejected then
+    table.insert(
+      meta,
+      "Submission rejected" .. (result.submissionId and (" (#" .. tostring(result.submissionId) .. ")") or "")
+    )
   else
     table.insert(meta, "Local check (not submitted)")
   end
   if #meta > 0 then
     table.insert(lines, table.concat(meta, "  •  "))
     table.insert(highlights, { line = #lines - 1, group = "HyperskillMuted" })
+  end
+
+  if result.submissionRejected and result.submissionRejectionReason and tostring(result.submissionRejectionReason) ~= "" then
+    table.insert(lines, "Rejection: " .. tostring(result.submissionRejectionReason))
+    table.insert(highlights, { line = #lines - 1, group = "HyperskillWarn" })
   end
 
   if #qf_items > 0 then

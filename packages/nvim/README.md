@@ -117,7 +117,7 @@ return {
 | Keymap | Command | Action |
 |---|---|---|
 | `<leader>hd` | `:Hyperskill desc` | Open Markdown stage description (`gx` opens topic links, `]s`/`[s` switches stage) |
-| `<leader>hc` | `:Hyperskill check` | Run local tests, submit result, show output panel & populate quickfix on compile errors |
+| `<leader>hc` | `:Hyperskill check` | Run local tests, show output panel & populate quickfix on compile errors (pass `--submit` to submit) |
 | `<leader>hs` | `:Hyperskill submit` | Submit solution directly to Hyperskill |
 | `<leader>hn` | `:Hyperskill next` | Switch to next stage (preserves learner files + `:checktime`) |
 | `<leader>hp` | `:Hyperskill prev` | Switch to previous stage (preserves learner files + `:checktime`) |

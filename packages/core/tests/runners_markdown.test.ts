@@ -5,11 +5,14 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import {
   analyzePythonStderr,
+  checkAndSubmitStage,
   detectGradleCompilationError,
   extractMessageFromStackTrace,
+  getEduSubmissionRejectionReason,
   getGradleModuleName,
   gradleSanitizeName,
   htmlToMarkdown,
+  HyperskillApiClient,
   loadProject,
   parseCargoTestOutput,
   parseEducationalPluginOutput,
@@ -17,11 +20,15 @@ import {
   parseJestJsonOutput,
   parseJUnitXml,
   parsePythonUnittestOutput,
+  readTaskInfoFile,
+  resolveGradleExecutable,
   runGradleEduTaskChecker,
   runOutputTaskChecker,
   writeCourseInfoFile,
+  writeCourseRemoteInfoFile,
   writeLessonInfoFile,
   writeTaskInfoFile,
+  writeTaskRemoteInfoFile,
   type CommandExecutor,
 } from '../src';
 
@@ -251,6 +258,319 @@ note: run with \`RUST_BACKTRACE=1\``;
     }));
     assert.equal(emptyRes.passed, false);
     assert.equal(emptyRes.actual, '<no output>');
+  });
+
+  it('resolveGradleExecutable discovers wrapper, GRADLE_HOME, PATH, and cached ~/.gradle/wrapper/dists (newest stable first)', async () => {
+    const base = await makeTempDir('hs-gradle-resolve-');
+    const projectRoot = path.join(base, 'proj');
+    const fakeHome = path.join(base, 'home');
+    const gradleHome = path.join(base, 'gradle-home');
+    const pathDir = path.join(base, 'path-bin');
+    await fs.mkdir(projectRoot, { recursive: true });
+    await fs.mkdir(path.join(gradleHome, 'bin'), { recursive: true });
+    await fs.mkdir(pathDir, { recursive: true });
+
+    // Create multiple cached wrapper distributions: older, newer stable, and a higher prerelease RC
+    const distEntries = [
+      ['gradle-8.2-bin', 'hash1', 'gradle-8.2'],
+      ['gradle-8.14-all', 'hash2', 'gradle-8.14'],
+      ['gradle-9.8.1-bin', 'hash3', 'gradle-9.8.1'],
+      ['gradle-10.0-rc-1-bin', 'hash4', 'gradle-10.0-rc-1'],
+    ];
+    for (const [distName, hashDir, verDir] of distEntries) {
+      const binDir = path.join(fakeHome, '.gradle', 'wrapper', 'dists', distName, hashDir, verDir, 'bin');
+      await fs.mkdir(binDir, { recursive: true });
+      await fs.writeFile(path.join(binDir, 'gradle.bat'), '@echo off\r\n', 'utf8');
+      await fs.writeFile(path.join(binDir, 'gradle'), '#!/bin/sh\n', 'utf8');
+    }
+
+    // 1. No wrapper, no GRADLE_HOME, no PATH -> discovers newest stable cached dist (9.8.1 > 8.14 > 8.2, preferring stable over 10.0-rc-1)
+    const winCached = resolveGradleExecutable(projectRoot, {
+      platform: 'win32',
+      env: { PATH: pathDir },
+      homeDir: fakeHome,
+    });
+    assert.ok(winCached.endsWith(path.join('gradle-9.8.1', 'bin', 'gradle.bat')), `Unexpected win cached: ${winCached}`);
+
+    const unixCached = resolveGradleExecutable(projectRoot, {
+      platform: 'linux',
+      env: { PATH: pathDir },
+      homeDir: fakeHome,
+    });
+    assert.ok(unixCached.endsWith(path.join('gradle-9.8.1', 'bin', 'gradle')), `Unexpected unix cached: ${unixCached}`);
+
+    // 2. Empty home, empty PATH -> falls back to 'gradle'
+    const emptyHome = path.join(base, 'empty-home');
+    await fs.mkdir(emptyHome, { recursive: true });
+    assert.equal(
+      resolveGradleExecutable(projectRoot, {
+        platform: 'win32',
+        env: { PATH: pathDir },
+        homeDir: emptyHome,
+      }),
+      'gradle',
+    );
+
+    // 3. PATH beats cached dists
+    const pathGradleBat = path.join(pathDir, 'gradle.bat');
+    await fs.writeFile(pathGradleBat, '@echo off\r\n', 'utf8');
+    assert.equal(
+      resolveGradleExecutable(projectRoot, {
+        platform: 'win32',
+        env: { PATH: pathDir },
+        homeDir: fakeHome,
+      }),
+      pathGradleBat,
+    );
+
+    // 4. GRADLE_HOME beats PATH
+    const homeGradleBat = path.join(gradleHome, 'bin', 'gradle.bat');
+    await fs.writeFile(homeGradleBat, '@echo off\r\n', 'utf8');
+    assert.equal(
+      resolveGradleExecutable(projectRoot, {
+        platform: 'win32',
+        env: { GRADLE_HOME: gradleHome, PATH: pathDir },
+        homeDir: fakeHome,
+      }),
+      homeGradleBat,
+    );
+
+    // 5. Project wrapper gradlew.bat beats GRADLE_HOME
+    const wrapperBat = path.join(projectRoot, 'gradlew.bat');
+    await fs.writeFile(wrapperBat, '@echo off\r\n', 'utf8');
+    assert.equal(
+      resolveGradleExecutable(projectRoot, {
+        platform: 'win32',
+        env: { GRADLE_HOME: gradleHome, PATH: pathDir },
+        homeDir: fakeHome,
+      }),
+      wrapperBat,
+    );
+  });
+
+  it('runGradleEduTaskChecker returns status=Error on ENOENT (exit 127) and does not invoke fallback testClasses', async () => {
+    const root = await makeTempDir('hs-gradle-enoent-');
+    const lessonDir = path.join(root, 'Demo Java');
+    const stageDir = path.join(lessonDir, 'Stage 1');
+    const taskDir = path.join(lessonDir, 'task');
+    await fs.mkdir(stageDir, { recursive: true });
+    await fs.mkdir(taskDir, { recursive: true });
+
+    await writeCourseInfoFile(root, {
+      type: 'hyperskill',
+      title: 'Demo Java',
+      language: 'English',
+      summary: 'desc',
+      programming_language: 'Java',
+      content: ['Demo Java'],
+      additional_files: [],
+      yaml_version: 5,
+    });
+    await writeLessonInfoFile(lessonDir, { type: 'framework', content: ['Stage 1'] });
+    await writeTaskInfoFile(stageDir, { type: 'edu', files: [], status: 'Unchecked', record: -1 });
+
+    const project = await loadProject(root);
+    let calls = 0;
+    const res = await runGradleEduTaskChecker(project, project.stages[0], async () => {
+      calls++;
+      return { exitCode: 127, stdout: '', stderr: 'spawn gradle ENOENT', durationMs: 4 };
+    });
+
+    assert.equal(calls, 1, 'Should not invoke :testClasses when Gradle executable is missing');
+    assert.equal(res.passed, false);
+    assert.equal(res.status, 'Error');
+    assert.equal(res.message, 'Gradle executable not found');
+    assert.ok(res.details?.includes('gradlew'));
+    assert.ok(res.details?.includes('Gradle'));
+  });
+
+  it('checkAndSubmitStage skips submission on runner Error & submitOnlyOnPass failure, and preserves local output on server rejection', async () => {
+    const root = await makeTempDir('hs-check-submit-guards-');
+    const lessonDir = path.join(root, 'Battleship Demo');
+    const stageDir = path.join(lessonDir, 'Stage 1');
+    const taskDir = path.join(lessonDir, 'task');
+    await fs.mkdir(stageDir, { recursive: true });
+    await fs.mkdir(path.join(taskDir, 'src'), { recursive: true });
+    await fs.mkdir(path.join(taskDir, 'test'), { recursive: true });
+    await fs.writeFile(path.join(taskDir, 'src', 'Main.java'), 'class Main {}\n', 'utf8');
+    await fs.writeFile(path.join(taskDir, 'test', 'Tests.java'), 'class Tests {}\n', 'utf8');
+
+    await writeCourseInfoFile(root, {
+      type: 'hyperskill',
+      title: 'Battleship Demo',
+      language: 'English',
+      summary: 'desc',
+      programming_language: 'Java',
+      content: ['Battleship Demo'],
+      additional_files: [],
+      yaml_version: 5,
+    });
+    await writeCourseRemoteInfoFile(root, {
+      hyperskill_project: {
+        id: 125,
+        ide_files: 'https://hyperskill.org/api/projects/125/additional-files/additional_files.json',
+        is_template_based: false,
+        use_ide: true,
+      },
+      update_date: 'Tue, 15 Dec 2026 06:00:00 UTC',
+      stages: [{ id: 668, step: 10597, is_completed: false }],
+      topics: {},
+    });
+    await writeLessonInfoFile(lessonDir, { type: 'framework', content: ['Stage 1'] });
+    await writeTaskInfoFile(stageDir, {
+      type: 'edu',
+      files: [
+        { name: 'src/Main.java', visible: true, learner_created: false, text: 'class Main {}\n' },
+        { name: 'test/Tests.java', visible: false, editable: false, propagatable: false, learner_created: false, text: 'class Tests {}\n' },
+      ],
+      status: 'Unchecked',
+      record: -1,
+    });
+    await writeTaskRemoteInfoFile(stageDir, { id: 10597 });
+
+    const project = await loadProject(root);
+    let attemptCalls = 0;
+    let submissionCalls = 0;
+    let nextServerSub: { id: number; attempt: number; status: string; hint?: string } = {
+      id: 77001,
+      attempt: 9001,
+      status: 'rejected',
+      hint: "Can't post a submission for this stage. Upgrade your subscription.",
+    };
+
+    const fakeApi = {
+      createAttempt: async () => {
+        attemptCalls++;
+        return { id: 9001, step: 10597, user: 1, status: 'active' };
+      },
+      createSubmission: async () => {
+        submissionCalls++;
+        return nextServerSub;
+      },
+    } as unknown as HyperskillApiClient;
+
+    // 1. Runner Error (ENOENT exit 127) -> NEVER calls createAttempt or createSubmission!
+    const errRes = await checkAndSubmitStage(project, {
+      api: fakeApi,
+      noSubmit: false,
+      commandExecutor: async () => ({ exitCode: 127, stdout: '', stderr: 'spawn gradle ENOENT', durationMs: 5 }),
+    });
+    assert.equal(errRes.status, 'Error');
+    assert.equal(errRes.passed, false);
+    assert.equal(errRes.submitted, false);
+    assert.equal(errRes.submissionId, null);
+    assert.equal(attemptCalls, 0, 'Must NOT call createAttempt on runner Error');
+    assert.equal(submissionCalls, 0, 'Must NOT POST /api/submissions on runner Error');
+    // task-info.yaml must stay valid CheckStatus (never 'Error')
+    const savedAfterErr = await readTaskInfoFile(stageDir);
+    assert.equal(savedAfterErr.status, 'Unchecked');
+
+    // Helper executor writing JUnit XML
+    const xmlDir = path.join(taskDir, 'build', 'test-results', 'test');
+    const failExec: CommandExecutor = async () => {
+      await fs.mkdir(xmlDir, { recursive: true });
+      await fs.writeFile(
+        path.join(xmlDir, 'TEST-Tests.xml'),
+        `<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="Tests" tests="1" failures="1">
+  <testcase name="start" classname="Tests" time="0.21">
+    <failure message="java.lang.AssertionError: Wrong answer in test #1&#10;Expected Player 2 prompt">java.lang.AssertionError: Wrong answer in test #1
+Expected Player 2 prompt
+    at Tests.start(Tests.java:10)</failure>
+  </testcase>
+</testsuite>`,
+        'utf8',
+      );
+      return { exitCode: 1, stdout: '', stderr: 'Tests > start FAILED', durationMs: 120 };
+    };
+    const passExec: CommandExecutor = async () => {
+      await fs.mkdir(xmlDir, { recursive: true });
+      await fs.writeFile(
+        path.join(xmlDir, 'TEST-Tests.xml'),
+        `<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="Tests" tests="1" failures="0">
+  <testcase name="start" classname="Tests" time="0.18"/>
+</testsuite>`,
+        'utf8',
+      );
+      return { exitCode: 0, stdout: 'BUILD SUCCESSFUL', stderr: '', durationMs: 150 };
+    };
+
+    // 2. submitOnlyOnPass: true + failing local check -> skips POST /api/submissions!
+    const skipFailRes = await checkAndSubmitStage(project, {
+      api: fakeApi,
+      noSubmit: false,
+      submitOnlyOnPass: true,
+      commandExecutor: failExec,
+    });
+    assert.equal(skipFailRes.passed, false);
+    assert.equal(skipFailRes.status, 'Failed');
+    assert.equal(skipFailRes.localPassed, false);
+    assert.equal(skipFailRes.submitted, false);
+    assert.equal(submissionCalls, 0, 'submitOnlyOnPass must skip submission when local tests fail');
+
+    // 3. Passing local check + server subscription rejection -> preserves localPassed/testResults/details & marks submitted=false, submissionRejected=true
+    const passRejected = await checkAndSubmitStage(project, {
+      api: fakeApi,
+      noSubmit: false,
+      submitOnlyOnPass: true,
+      commandExecutor: passExec,
+    });
+    assert.equal(submissionCalls, 1);
+    assert.equal(passRejected.submitted, false);
+    assert.equal(passRejected.submissionRejected, true);
+    assert.equal(
+      passRejected.submissionRejectionReason,
+      "Can't post a submission for this stage. Upgrade your subscription.",
+    );
+    assert.equal(passRejected.submissionId, 77001);
+    assert.equal(passRejected.passed, false);
+    assert.equal(passRejected.status, 'Unchecked');
+    assert.equal(passRejected.localPassed, true);
+    assert.equal(passRejected.localStatus, 'Solved');
+    assert.equal(passRejected.testResults.length, 1);
+    assert.equal(passRejected.testResults[0].passed, true);
+    assert.ok(passRejected.message.includes('Local tests passed, but Hyperskill rejected submission #77001'));
+    assert.ok(passRejected.details?.includes('Congratulations!'));
+    assert.ok(passRejected.details?.includes('Upgrade your subscription.'));
+
+    // 4. Failing local check + explicit submit + server rejection -> keeps status='Failed' AND preserves full local failure output!
+    const failRejected = await checkAndSubmitStage(project, {
+      api: fakeApi,
+      noSubmit: false,
+      commandExecutor: failExec,
+    });
+    assert.equal(submissionCalls, 2);
+    assert.equal(failRejected.submitted, false);
+    assert.equal(failRejected.submissionRejected, true);
+    assert.equal(failRejected.submissionId, 77001);
+    assert.equal(failRejected.passed, false);
+    assert.equal(failRejected.status, 'Failed');
+    assert.equal(failRejected.localPassed, false);
+    assert.equal(failRejected.localStatus, 'Failed');
+    assert.equal(failRejected.testResults.length, 1);
+    assert.ok(failRejected.message.includes('Local check failed (Wrong answer in test #1)'));
+    assert.ok(failRejected.message.includes('Hyperskill also rejected submission #77001'));
+    assert.ok(failRejected.details?.includes('Expected Player 2 prompt'));
+    assert.ok(failRejected.details?.includes('Upgrade your subscription.'));
+
+    // 5. Normal accepted 'wrong' submission for locally failing check is NOT treated as rejection
+    assert.equal(
+      getEduSubmissionRejectionReason(
+        { id: 2, attempt: 2, status: 'wrong', feedback: { message: 'Wrong answer in test #1' } },
+        'Failed',
+      ),
+      null,
+    );
+    nextServerSub = { id: 77002, attempt: 9001, status: 'wrong' };
+    const failAccepted = await checkAndSubmitStage(project, {
+      api: fakeApi,
+      noSubmit: false,
+      commandExecutor: failExec,
+    });
+    assert.equal(failAccepted.submitted, true);
+    assert.equal(failAccepted.submissionRejected, false);
+    assert.equal(failAccepted.submissionId, 77002);
   });
 });
 

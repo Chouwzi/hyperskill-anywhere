@@ -50,7 +50,7 @@ VS Code extension for **Hyperskill Academy (JetBrains Academy)** projects, readi
 | Setting | Default | Description |
 |---|---|---|
 | `hyperskill.autoSaveSnapshot` | `true` | Auto-commit deduplicated `storage_v3` snapshots on save inside `task/` |
-| `hyperskill.autoSubmitOnPass` | `true` | Submit local stage checks to Hyperskill automatically when signed in |
+| `hyperskill.autoSubmitOnPass` | `false` | Automatically submit to Hyperskill when local stage checks pass and you are signed in |
 | `hyperskill.defaultConflictStrategy` | `"prompt"` | Strategy on forward stage conflict (`"prompt"`, `"keep"`, `"replace"`, `"merge"`) |
 | `hyperskill.historyPageSize` | `50` | Commits fetched per page (`10..200`) |
 

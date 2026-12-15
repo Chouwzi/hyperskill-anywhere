@@ -18,6 +18,7 @@ import {
   writeLessonInfoFile,
   writeTaskInfoFile,
   writeTaskRemoteInfoFile,
+  type CommandExecutor,
   type FileEntry,
   type LoadedProject,
   type StepikBasedSubmission,
@@ -55,11 +56,12 @@ async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void
 function loadExtensionWithMock(harness: MockVsCodeHarness): {
   createHyperskillController: (
     vscodeApi?: unknown,
-    deps?: { auth?: AuthManager; api?: HyperskillApiClient },
+    deps?: { auth?: AuthManager; api?: HyperskillApiClient; commandExecutor?: CommandExecutor },
   ) => {
     register: (ctx: { subscriptions: Array<{ dispose(): void }> }) => void;
     detectAndLoadProject: () => Promise<LoadedProject | null>;
     getProject: () => LoadedProject | null;
+    getConfig: () => { autoSubmitOnPass: boolean };
     dispose: () => void;
   };
   restore: () => void;
@@ -77,11 +79,12 @@ function loadExtensionWithMock(harness: MockVsCodeHarness): {
   const extMod = require(extPath) as {
     createHyperskillController: (
       vscodeApi?: unknown,
-      deps?: { auth?: AuthManager; api?: HyperskillApiClient },
+      deps?: { auth?: AuthManager; api?: HyperskillApiClient; commandExecutor?: CommandExecutor },
     ) => {
       register: (ctx: { subscriptions: Array<{ dispose(): void }> }) => void;
       detectAndLoadProject: () => Promise<LoadedProject | null>;
       getProject: () => LoadedProject | null;
+      getConfig: () => { autoSubmitOnPass: boolean };
       dispose: () => void;
     };
   };
@@ -1104,6 +1107,143 @@ describe('Remote sync, jumpToLatestStage, pullSubmission, and openProject flows'
       assert.ok(syncCall, 'Expected sync notification to offer Jump to Stage 3');
       assert.ok(syncCall.items.includes('Pull Latest Submission'));
       assert.equal(controller.getProject()?.currentStageIndex, 3);
+
+      controller.dispose();
+    } finally {
+      loadedExt.restore();
+      await env.cleanup();
+      await fs.rm(tmpCfg, { recursive: true, force: true });
+    }
+  });
+
+  it('cmdCheck defaults to local-only, honors autoSubmitOnPass only on pass, skips submit on Error, and logs rejection without losing local details', async () => {
+    const env = await createTempHyperskillProject(2);
+    const tmpCfg = await fs.mkdtemp(path.join(os.tmpdir(), 'hs-vscode-check-auth-'));
+    const harness = createMockVsCode([env.rootDir]);
+    const loadedExt = loadExtensionWithMock(harness);
+
+    try {
+      // Verify package.json defaults autoSubmitOnPass to false
+      const pkgPath = path.resolve(__dirname, '..', '..', 'package.json');
+      const pkg = JSON.parse(await fs.readFile(pkgPath, 'utf8')) as {
+        contributes: {
+          configuration: { properties: { 'hyperskill.autoSubmitOnPass': { default: boolean } } };
+        };
+      };
+      assert.equal(pkg.contributes.configuration.properties['hyperskill.autoSubmitOnPass'].default, false);
+
+      const store = new CredentialStore(tmpCfg);
+      await store.saveCredentials({
+        accessToken: 'fake-token',
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+        user: { id: 77, fullname: 'Test Learner' },
+      });
+
+      let postSubCount = 0;
+      const fetchImpl: typeof fetch = async (input) => {
+        const url = String(input);
+        if (url.includes('/api/attempts')) {
+          return new Response(
+            JSON.stringify({ attempts: [{ id: 8001, step: 20002, user: 77, status: 'active' }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/submissions')) {
+          postSubCount++;
+          return new Response(
+            JSON.stringify({
+              submissions: [
+                {
+                  id: 77001,
+                  attempt: 8001,
+                  status: 'rejected',
+                  hint: "Can't post a submission for this stage. Upgrade your subscription.",
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ profiles: [{ id: 77, fullname: 'Test Learner', is_guest: false }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      };
+
+      const xmlDir = path.join(env.project.taskDirPath, 'build', 'test-results', 'test');
+      let runnerMode: 'pass' | 'fail' | 'enoent' = 'pass';
+      const mockExecutor: CommandExecutor = async () => {
+        if (runnerMode === 'enoent') {
+          return { exitCode: 127, stdout: '', stderr: 'spawn gradle ENOENT', durationMs: 5 };
+        }
+        await fs.mkdir(xmlDir, { recursive: true });
+        if (runnerMode === 'pass') {
+          await fs.writeFile(
+            path.join(xmlDir, 'TEST-Tests.xml'),
+            '<?xml version="1.0"?><testsuite name="Tests" tests="1" failures="0"><testcase name="start" classname="Tests" time="0.1"/></testsuite>',
+            'utf8',
+          );
+          return { exitCode: 0, stdout: 'BUILD SUCCESSFUL', stderr: '', durationMs: 80 };
+        }
+        await fs.writeFile(
+          path.join(xmlDir, 'TEST-Tests.xml'),
+          '<?xml version="1.0"?><testsuite name="Tests" tests="1" failures="1"><testcase name="start" classname="Tests" time="0.1"><failure message="java.lang.AssertionError: Wrong answer in test #1&#10;Missing ship prompt">java.lang.AssertionError: Wrong answer in test #1\nMissing ship prompt\n    at Tests.start(Tests.java:10)</failure></testcase></testsuite>',
+          'utf8',
+        );
+        return { exitCode: 1, stdout: '', stderr: 'Tests > start FAILED', durationMs: 90 };
+      };
+
+      const auth = new AuthManager({ store, fetchImpl });
+      const api = new HyperskillApiClient({ auth, fetchImpl });
+      const controller = loadedExt.createHyperskillController(harness.vscode, {
+        auth,
+        api,
+        commandExecutor: mockExecutor,
+      });
+      controller.register({ subscriptions: [] });
+      await controller.detectAndLoadProject();
+
+      // 1. Default autoSubmitOnPass=false -> Check runs local-only (0 remote submissions)
+      assert.equal(controller.getConfig().autoSubmitOnPass, false);
+      runnerMode = 'pass';
+      await harness.vscode.commands.executeCommand('hyperskill.check');
+      assert.equal(postSubCount, 0, 'Default Check must run local-only without submitting');
+      assert.ok(harness.infoMessages.some((m) => m.includes('PASSED')));
+
+      // 2. autoSubmitOnPass=true + failing local check -> Check skips remote submission
+      harness.configValues.autoSubmitOnPass = true;
+      runnerMode = 'fail';
+      await harness.vscode.commands.executeCommand('hyperskill.check');
+      assert.equal(postSubCount, 0, 'autoSubmitOnPass must not submit when local tests fail');
+
+      // 3. autoSubmitOnPass=true + passing local check + server rejection -> logs rejection, NOT "Submitted to Hyperskill"
+      harness.outputLines.length = 0;
+      harness.warningMessages.length = 0;
+      runnerMode = 'pass';
+      await harness.vscode.commands.executeCommand('hyperskill.check');
+      assert.equal(postSubCount, 1);
+      const outPassRej = harness.outputLines.join('\n');
+      assert.ok(outPassRej.includes('Hyperskill rejected submission #77001'));
+      assert.ok(outPassRej.includes('Congratulations!'));
+      assert.ok(!outPassRej.includes('Submitted to Hyperskill'));
+      assert.ok(harness.warningMessages.some((m) => m.includes('Local tests PASSED') && m.includes('#77001')));
+
+      // 4. Explicit Submit on runner Error (ENOENT) -> skips POST /api/submissions cleanly
+      harness.outputLines.length = 0;
+      runnerMode = 'enoent';
+      await harness.vscode.commands.executeCommand('hyperskill.submit');
+      assert.equal(postSubCount, 1, 'Must never submit when runner fails with ENOENT Error');
+      assert.ok(harness.outputLines.join('\n').includes('Gradle executable not found'));
+
+      // 5. Explicit Submit on failing local check + server rejection -> preserves local details AND logs rejection
+      harness.outputLines.length = 0;
+      runnerMode = 'fail';
+      await harness.vscode.commands.executeCommand('hyperskill.submit');
+      assert.equal(postSubCount, 2);
+      const outFailRej = harness.outputLines.join('\n');
+      assert.ok(outFailRej.includes('Missing ship prompt'), 'Must preserve local test output in OutputChannel');
+      assert.ok(outFailRej.includes('Hyperskill rejected submission #77001'));
+      assert.ok(!outFailRej.includes('Submitted to Hyperskill'));
 
       controller.dispose();
     } finally {

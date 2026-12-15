@@ -140,8 +140,8 @@ hyperskill open 125 --dir ./my-projects
 hyperskill status
 hyperskill desc
 hyperskill stages
-hyperskill check                 # Run local tests + submit result
-hyperskill check --no-submit     # Local tests only
+hyperskill check                 # Run local tests only (default)
+hyperskill check --submit        # Run local tests + submit result
 hyperskill next                  # Switch to next stage (preserves learner files)
 hyperskill prev                  # Switch to previous stage (preserves learner files)
 hyperskill latest                # Jump to latest active stage (same as: hyperskill switch latest)
